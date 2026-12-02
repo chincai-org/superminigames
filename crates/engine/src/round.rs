@@ -11,7 +11,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use std::time::Duration;
 
-use superminigames_core::game::{Game, GameAction, GameError, GameEvent, GameInput, ScoringMode};
+use superminigames_core::game::{
+    Game, GameAction, GameError, GameEvent, GameInput, ScoringMode, TimeModel,
+};
 use superminigames_core::ids::{GameId, PlayerId};
 use superminigames_core::outcome::{DisqualificationReason, PlayerOutcome, outcome_of};
 use superminigames_core::scoring::{compute_places, points_for_place};
@@ -20,7 +22,9 @@ use tokio::time::Instant;
 
 use crate::presence::ReconnectGrace;
 use crate::replay::ReplayRecorder;
-use crate::report::{PlayerState, PlayerStatus, ReplayLog, RoundRecord, RoundStatus, SkipReason};
+use crate::report::{
+    PlayerState, PlayerStatus, ReplayLog, RoundRecord, RoundStatus, SkipReason, Standing,
+};
 use crate::selection::{OwnedPick, RoundPick};
 
 /// A slot gets one attempt plus three retries (FLR-1).
@@ -31,6 +35,14 @@ pub const LAG_CAP_MS: u32 = 1_000;
 
 /// Total lag credit one player may be given in a round (TMR-11, SEC-9).
 pub const LAG_TOTAL_CAP_MS: u32 = 10_000;
+
+/// Extra time a `PlayerClocks` round gets past `time_limit` before the hard
+/// deadline fires (SCP-4, TMR-1, CLK-1, DEC-67).
+///
+/// It equals `2 * LAG_TOTAL_CAP_MS + CLOCK_GRACE_MS`, so both players can spend
+/// their whole lag budget and still have the game's own flag rule end the round
+/// before the hard cap can.
+pub const CLOCK_SLACK_MS: u64 = 21_000;
 
 /// Why a slot did not reach play (RND-5, RND-6, FLR-3, FLR-4).
 ///
@@ -118,6 +130,9 @@ pub struct RoundRunner {
     game_id: GameId,
     /// Participants in seat order (RND-11); records and tie order use this.
     participants: Vec<PlayerId>,
+    /// Participants in first-mover order, passed to the game and announced in
+    /// `RoundStarting` (RND-11, PRO-18).
+    first_mover_order: Vec<PlayerId>,
     attempts: u8,
     /// Cached from the registered game before play; never read off the live game
     /// (SCR-1, RND-9).
@@ -193,7 +208,7 @@ impl RoundRunner {
         record_replays: bool,
         mut clock: impl FnMut() -> Instant,
     ) -> Result<Box<Self>, StartFailed> {
-        let players = first_mover_order(participants, first_mover_seat);
+        let first_mover_order = first_mover_order(participants, first_mover_seat);
         let mut attempts: u8 = 0;
         while attempts < START_ATTEMPTS {
             attempts += 1;
@@ -203,19 +218,22 @@ impl RoundRunner {
                 continue; // a panicking factory is a failed attempt (FLR-1, FLR-7)
             };
             let initialized = catch_unwind(AssertUnwindSafe(|| {
-                game.initialize(pick.game_seed, &players, time_limit_ms)
+                game.initialize(pick.game_seed, &first_mover_order, time_limit_ms)
             }));
             match initialized {
                 Ok(Ok(())) => {
                     // TMR-1, FLR-2: capture the clock only now, on the slot that
                     // reaches play, so a retry never shortens the deadline.
                     let round_start = clock();
+                    // TMR-9, CLK-1: the game's own time model decides whether
+                    // the hard cap needs slack; it is read once, before play.
+                    let time_model = game.time_model();
                     // REP-1: the header is fixed at start; inputs are appended later.
                     let recorder = if record_replays {
                         Some(ReplayRecorder::new(
                             pick.game_id.clone(),
                             pick.game_seed,
-                            players,
+                            first_mover_order.clone(),
                             time_limit_ms,
                         ))
                     } else {
@@ -225,12 +243,19 @@ impl RoundRunner {
                         game,
                         game_id: pick.game_id,
                         participants: participants.to_vec(),
+                        first_mover_order,
                         attempts,
                         scoring_mode: pick.scoring_mode,
                         recorder,
                         last_at_ms: 0,
                         round_start,
-                        deadline: round_start + Duration::from_millis(time_limit_ms),
+                        // TMR-1, DEC-67: a game that keeps its own player
+                        // clocks gets `CLOCK_SLACK_MS` on top, so its flag rule
+                        // (lag credit plus grace) always fires before this cap.
+                        // A round-deadline-only game gets the plain limit.
+                        deadline: round_start
+                            + Duration::from_millis(time_limit_ms)
+                            + slack_for(time_model),
                         grace: ReconnectGrace::new(),
                         away: Vec::new(),
                         left: Vec::new(),
@@ -342,6 +367,11 @@ impl RoundRunner {
     /// Participants in seat order (RND-11).
     pub fn participants(&self) -> &[PlayerId] {
         &self.participants
+    }
+
+    /// Participants in first-mover order, passed to `Game::initialize` (PRO-18).
+    pub fn first_mover_order(&self) -> &[PlayerId] {
+        &self.first_mover_order
     }
 
     /// The selected game's id, for the `RoundStarting` event (ARC-3).
@@ -508,6 +538,28 @@ impl RoundRunner {
                 status: PlayerStatus::Away,
             }]
         }
+    }
+
+    /// A participant left the match for good: tick `PlayerLeft` at `now` with no
+    /// reconnect grace (LOB-17).
+    ///
+    /// Unlike [`expire`](Self::expire) this waits for nothing — the spec says a
+    /// `Leave` mid-round ticks `PlayerLeft` at once and the round then finishes
+    /// normally. Any pending grace for that player is dropped so a later
+    /// `expire` cannot tick them a second time. A repeated leave, a non-
+    /// participant, or a leave once the round is over ticks nothing (TMR-4).
+    pub fn forfeit(&mut self, player: PlayerId, now: Instant) -> Vec<RoundEvent> {
+        if self.ended() || now >= self.deadline {
+            return Vec::new();
+        }
+        if !self.participants.contains(&player) || self.left.contains(&player) {
+            return Vec::new();
+        }
+        let at_ms = self.at_ms(now);
+        self.away.retain(|away| *away != player);
+        self.grace.cancel(player);
+        self.left.push(player);
+        self.step(at_ms, GameInput::PlayerLeft(player)).events
     }
 
     /// Expires every reconnect grace due at `now`: each expired participant is
@@ -708,6 +760,7 @@ impl RoundRunner {
                 status: RoundStatus::Skipped(SkipReason::NoResults),
                 placements: Vec::new(),
                 round_disqualified,
+                forfeited: Vec::new(),
                 removed_this_round,
                 replay,
             };
@@ -737,12 +790,21 @@ impl RoundRunner {
             status: RoundStatus::Scored,
             placements,
             round_disqualified,
+            forfeited: Vec::new(),
             removed_this_round,
             replay,
         }
     }
 }
 
+/// TMR-1, DEC-67: extra slack the hard cap needs so a game's own clocks always
+/// flag first. Only a `PlayerClocks` game can flag, so only it gets the slack.
+fn slack_for(time_model: TimeModel) -> Duration {
+    match time_model {
+        TimeModel::PlayerClocks => Duration::from_millis(CLOCK_SLACK_MS),
+        TimeModel::RoundDeadlineOnly => Duration::ZERO,
+    }
+}
 /// Participants in first-mover order (RND-11): `players[0]` moves first, so the
 /// seat named by RNG-11 is swapped to the front.
 fn first_mover_order(participants: &[PlayerId], first_mover_seat: usize) -> Vec<PlayerId> {
@@ -839,8 +901,74 @@ fn skipped_record(
         status: RoundStatus::Skipped(reason),
         placements: Vec::new(),
         round_disqualified: Vec::new(),
+        forfeited: Vec::new(),
         removed_this_round,
         replay,
+    }
+}
+
+/// RND-14: the record of a forfeit round, plus the points it awards.
+///
+/// `present` is the one InMatch player who was Present at the round start;
+/// every other InMatch player is absent. `n` for SCR-6 is the number of InMatch
+/// players, so the record's `participants` covers all of them in seat order
+/// (RND-11), taken from `states`, never from the caller's list order. The present
+/// player is `Placed(1)` and each absent player a `NoResult`, so SCR-5 ranks them
+/// below and SCR-6 awards 12 and 0 in a two-player match; scoring through the
+/// same helpers keeps SCR-11's `6 * n` total. No game is selected or started, so
+/// `game` stays `None` and `attempts` is 0; the absent players are named in
+/// `forfeited` in seat order, not in `round_disqualified`, because a forfeit is
+/// not a disqualification.
+pub fn forfeit_record(
+    states: &mut [PlayerState],
+    round_index: u32,
+    present: PlayerId,
+    removed_this_round: Vec<PlayerId>,
+) -> RoundRecord {
+    // RND-11: records use seat order, which is the order of `states` (ARC-1).
+    let participants: Vec<PlayerId> = states
+        .iter()
+        .filter(|state| state.standing == Standing::InMatch)
+        .map(|state| state.player.id)
+        .collect();
+    let forfeited: Vec<PlayerId> = participants
+        .iter()
+        .copied()
+        .filter(|player| *player != present)
+        .collect();
+    let outcomes: Vec<PlayerOutcome> = participants
+        .iter()
+        .map(|player| {
+            if *player == present {
+                PlayerOutcome::Placed(1)
+            } else {
+                // The absent player left the round (PRS-6).
+                PlayerOutcome::NoResult(DisqualificationReason::LeftRound)
+            }
+        })
+        .collect();
+    let n = participants.len();
+    let places = compute_places(&outcomes);
+    let mut placements = Vec::with_capacity(n);
+    for (index, &player) in participants.iter().enumerate() {
+        let (place, group) = places[index];
+        let points = points_for_place(n, place, group);
+        if let Some(state) = states.iter_mut().find(|state| state.player.id == player) {
+            state.total_points = state.total_points.saturating_add(points);
+        }
+        placements.push((player, place as u8, points));
+    }
+    RoundRecord {
+        round_index,
+        game: None,
+        participants,
+        attempts: 0,
+        status: RoundStatus::Forfeit,
+        placements,
+        round_disqualified: Vec::new(),
+        forfeited,
+        removed_this_round,
+        replay: None,
     }
 }
 

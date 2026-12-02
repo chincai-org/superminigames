@@ -18,7 +18,7 @@ use superminigames_engine::actor::{
     Command, EngineEvent, EngineInit, EngineOptions, INBOX_CAPACITY, spawn_engine,
     spawn_engine_with_event_capacity,
 };
-use superminigames_engine::error::{EngineError, LobbyError};
+use superminigames_engine::error::{EngineError, InputError, LobbyError};
 use superminigames_engine::lobby::LOBBY_IDLE_TIMEOUT;
 use superminigames_engine::registry::GameRegistry;
 use superminigames_logic::phase::Phase;
@@ -200,7 +200,7 @@ async fn t_arc_3_events_report_snapshots_and_phase_changes() {
 
 #[tokio::test(start_paused = true)]
 async fn t_arc_5_invalid_transition_is_a_typed_error() {
-    // REQ: ARC-5, LOB-4, LOB-9
+    // REQ: ARC-5, LOB-4, LOB-9, LOB-17
     let (handle, mut events) = started();
     let host = player(1);
     let guest = lobby_player(2);
@@ -252,14 +252,19 @@ async fn t_arc_5_invalid_transition_is_a_typed_error() {
             .await,
         Err(EngineError::Lobby(LobbyError::WrongState))
     );
-    // A presence event is still accepted (LOB-4 exception).
+    // LOB-17: `Leave` is still accepted (LOB-4 exception) and forfeits the
+    // match, so the guest is Removed at once and `PlayerLeft` is ticked with no
+    // reconnect grace.
     assert_eq!(
         handle.send(Command::Leave { player: guest.id }).await,
         Ok(())
     );
-    // The round is running, so a participant's input is accepted even though
-    // that player is now away inside their grace (PRS-6, T-PRS-11).
-    assert_eq!(handle.send(input()).await, Ok(()));
+    // Because no grace was kept, a later input from that player is a typed
+    // error rather than an accepted move (TMR-2, LOB-17).
+    assert_eq!(
+        handle.send(input()).await,
+        Err(EngineError::Input(InputError::PlayerLeftRound))
+    );
 }
 
 #[tokio::test(start_paused = true)]

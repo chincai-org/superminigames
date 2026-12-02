@@ -6,7 +6,9 @@ use superminigames_core::config::{GameFilterMode, MatchConfig};
 use superminigames_core::game::{Game, GameAction, GameResult, ScoringMode, TimeModel};
 use superminigames_core::ids::{Player, PlayerId, Visibility};
 use superminigames_core::outcome::{DisqualificationReason, PlayerOutcome};
-use superminigames_engine::actor::{Command, EngineEvent, EngineInit, EngineOptions, spawn_engine};
+use superminigames_engine::actor::{
+    Command, EngineEvent, EngineInit, EngineOptions, ROUND_BREAK, spawn_engine,
+};
 use superminigames_engine::error::{EngineError, InputError, LobbyError};
 use superminigames_engine::registry::GameRegistry;
 use superminigames_engine::report::{MatchReport, PlayerStatus, RoundStatus, SkipReason, Standing};
@@ -245,7 +247,13 @@ async fn t_arc_2_the_report_is_rebuilt_from_the_events() {
     for (round_index, game, participants) in &starts {
         let record = &report.rounds[*round_index as usize];
         assert_eq!(record.game.as_ref(), Some(game));
-        assert_eq!(&record.participants, participants);
+        // RND-11: the record keeps seat order and the event keeps first-mover
+        // order (PRO-18), so the two name the same players, possibly reordered.
+        let mut from_event = participants.clone();
+        from_event.sort();
+        let mut from_record = record.participants.clone();
+        from_record.sort();
+        assert_eq!(from_record, from_event);
     }
     // The points in those records add up to the final ranking.
     for entry in &report.final_ranking {
@@ -338,14 +346,15 @@ async fn t_arc_4_tracing_does_not_change_the_match_report() {
 #[tokio::test(start_paused = true)]
 async fn t_mth_3_first_mover_advances_only_when_game_starts() {
     // REQ: RNG-11, RND-11, T-MTH-3
-    // Round 0 starts, round 1 is skipped (player 2 is away) and round 2 starts
-    // again: the skipped round must not consume an alternation step.
+    // Round 0 starts, round 1 is forfeited by the absent player 2 and round 2
+    // starts again: a round that never started must not consume an alternation
+    // step (RND-14, RNG-11).
     let (handle, mut events) = spawn(3, 3);
     ready_and_start(&handle).await;
-    // RND-11: `RoundStarting.participants` is seat order, so the first mover is
-    // read from the replay, whose players are in first-mover order.
+    // RND-11, PRO-18: `RoundStarting.participants` is in first-mover order, so
+    // the first mover is read from the replay, whose players are in that order.
     let mut first_movers = Vec::new();
-    let mut skipped = Vec::new();
+    let mut not_started = Vec::new();
     while first_movers.len() < 2 {
         match events.recv().await {
             Some(EngineEvent::RoundStarting { participants, .. }) => {
@@ -360,8 +369,12 @@ async fn t_mth_3_first_mover_advances_only_when_game_starts() {
                     .expect("complete game");
             }
             Some(EngineEvent::RoundFinished(record)) => {
-                if record.status == RoundStatus::Skipped(SkipReason::NotEnoughPlayers) {
-                    skipped.push(record.round_index);
+                // RND-14: a forfeit consumes the slot but starts no game.
+                if matches!(
+                    record.status,
+                    RoundStatus::Forfeit | RoundStatus::Skipped(SkipReason::NotEnoughPlayers)
+                ) {
+                    not_started.push(record.round_index);
                     // (Re)connect for the next start.
                     handle
                         .send(Command::Connection {
@@ -407,10 +420,91 @@ async fn t_mth_3_first_mover_advances_only_when_game_starts() {
         "the role alternates per started game"
     );
     assert_eq!(
-        skipped,
+        not_started,
         vec![1],
-        "the skipped round must not consume an alternation step"
+        "the forfeited round must not consume an alternation step"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_pro_11_round_starting_participants_are_in_first_mover_order() {
+    // REQ: PRO-18, RND-11, RNG-11, T-PRO-11
+    // Every round starts with both players present, so `games_started` equals the
+    // round index and the RNG-11 seat decides who `participants[0]` must be.
+    //
+    // Seat order comes from `LobbySnapshot::seats`, never from the event under
+    // test, so this cannot pass by construction (PRO-18 says `participants` is
+    // *first-mover* order, not seat order).
+    let (handle, mut events) = spawn(3, 3);
+    ready_and_start(&handle).await;
+    let opening = opening_bit(5);
+    let mut seat_order: Option<Vec<PlayerId>> = None;
+    let mut starts = Vec::new();
+    let mut replay_movers = Vec::new();
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::LobbyChanged(snapshot)) if snapshot.seats.len() == 2 => {
+                let seats: Vec<PlayerId> =
+                    snapshot.seats.iter().map(|(player, _)| player.id).collect();
+                seat_order = Some(seats);
+            }
+            Some(EngineEvent::RoundStarting {
+                round_index,
+                participants,
+                ..
+            }) => {
+                starts.push((round_index, participants.clone()));
+                handle
+                    .send(Command::Input {
+                        player: participants[0],
+                        action: GameAction(Vec::new()),
+                        lag_credit_ms: 0,
+                        received_at: Instant::now(),
+                    })
+                    .await
+                    .expect("finish the round");
+            }
+            Some(EngineEvent::RoundFinished(record)) => {
+                let replay = record.replay.as_ref().expect("record_replays is on");
+                replay_movers.push(replay.players[0]);
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    let seats = seat_order.expect("the lobby reported two seats");
+    assert_eq!(starts.len(), 3, "every round started a game");
+    assert_eq!(result.rounds.len(), 3);
+    for (round_index, participants) in &starts {
+        let first = seats[first_mover_seat(opening, *round_index as usize)];
+        let second = if first == seats[0] {
+            seats[1]
+        } else {
+            seats[0]
+        };
+        // PRO-18: `participants[0]` moves first; the other player is second.
+        assert_eq!(
+            participants[0], first,
+            "round {round_index}: participants[0] must be the RNG-11 first mover"
+        );
+        assert_eq!(
+            participants[1], second,
+            "round {round_index}: participants[1] must be the other seat"
+        );
+    }
+    // RND-11: the same first-mover order reaches `initialize`, so the replay log
+    // records it too.
+    let from_events: Vec<PlayerId> = starts.iter().map(|(_, order)| order[0]).collect();
+    assert_eq!(
+        replay_movers, from_events,
+        "the event order and the order passed to the game must agree"
+    );
+    // RNG-11: the role alternates per started game.
+    assert_ne!(from_events[0], from_events[1]);
+    assert_ne!(from_events[1], from_events[2]);
+    assert_eq!(from_events[0], from_events[2]);
+    assert_eq!(from_events[0], seats[usize::from(opening)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -601,7 +695,7 @@ fn scored_deadline_game() -> Box<dyn Game> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn t_mth_1_five_slots_keep_indices_when_two_are_skipped() {
+async fn t_mth_1_five_slots_keep_indices_when_two_are_forfeited() {
     // REQ: MTH-1, T-MTH-1
     let (handle, mut events) = spawn(5, 10);
     ready_and_start(&handle).await;
@@ -655,7 +749,7 @@ async fn t_mth_1_five_slots_keep_indices_when_two_are_skipped() {
     assert!(
         result.rounds[..2]
             .iter()
-            .all(|r| r.status == RoundStatus::Skipped(SkipReason::NotEnoughPlayers))
+            .all(|r| r.status == RoundStatus::Forfeit)
     );
     assert!(
         result.rounds[2..]
@@ -699,23 +793,20 @@ async fn t_prs_7_deadline_timeout_does_not_change_absence_streak() {
     };
     assert_eq!(finished[0], RoundStatus::Skipped(SkipReason::NoResults));
     // The timeout must not have counted as an absence: the removal only fires
-    // at round 2's start, so round 1 still ran.
+    // at round 2's start, so round 1 still ran and was won by forfeit (RND-14).
     assert_eq!(finished.len(), 2);
-    assert_eq!(
-        finished[1],
-        RoundStatus::Skipped(SkipReason::NotEnoughPlayers)
-    );
+    assert_eq!(finished[1], RoundStatus::Forfeit);
     assert_eq!(result.rounds.len(), 2);
     assert!(result.ended_early);
     assert_eq!(result.final_ranking[1].standing, Standing::Removed);
 }
 
 #[tokio::test(start_paused = true)]
-async fn t_prs_6_one_connected_skips_and_advances_absence_streak() {
-    // REQ: RND-3, PRS-2, PRS-3, T-PRS-6
+async fn t_prs_6_one_connected_wins_by_forfeit_and_advances_absence_streak() {
+    // REQ: RND-3, RND-14, PRS-2, PRS-3, SCR-11, T-PRS-6
     // K = 2. Player 2 is away from the very first presence snapshot, so round 0
-    // is skipped and the streak reaches 1; at round 1's start it reaches 2 and
-    // player 2 is Removed, ending the match early.
+    // is a forfeit win for player 1 and the streak reaches 1; at round 1's start
+    // it reaches 2 and player 2 is Removed, ending the match early.
     let (handle, mut events) = spawn(4, 2);
     ready_and_start(&handle).await;
     // Force the second player absent before the slot presence snapshot.
@@ -728,15 +819,27 @@ async fn t_prs_6_one_connected_skips_and_advances_absence_streak() {
         .expect("disconnect");
     let result = report(&mut events).await;
     assert_eq!(result.rounds.len(), 1);
+    let forfeit = &result.rounds[0];
+    assert_eq!(forfeit.status, RoundStatus::Forfeit);
+    // RND-14: no game was selected or started.
+    assert!(forfeit.game.is_none());
+    assert_eq!(forfeit.attempts, 0);
+    // RND-14: the present player takes place 1 for 12 points and the absent one
+    // place 2 for 0, which is SCR-11's `6 * n` exactly.
     assert_eq!(
-        result.rounds[0].status,
-        RoundStatus::Skipped(SkipReason::NotEnoughPlayers)
+        forfeit.placements,
+        vec![(player(1), 1, 12), (player(2), 2, 0)]
     );
-    assert!(result.rounds[0].placements.is_empty());
+    assert_eq!(forfeit.forfeited, vec![player(2)]);
+    assert!(forfeit.round_disqualified.is_empty());
+    // SCR-9: an absent player scores nothing for the round.
+    assert_eq!(result.rounds[0].placements[1].2, 0);
+    assert_eq!(result.final_ranking[0].total_points, 12);
     assert_eq!(result.final_ranking[1].total_points, 0);
-    // The skipped start advanced the streak to 1, so the next start removes
+    // The forfeited start advanced the streak to 1, so the next start removes
     // player 2 (PRS-2, PRS-3).
     assert!(result.ended_early);
+    assert_eq!(result.final_ranking[0].rank, 1);
     assert_eq!(result.final_ranking[1].standing, Standing::Removed);
 }
 
@@ -1023,7 +1126,7 @@ async fn t_tmr_2_a_game_wakeup_ticks_once_and_never_spins() {
     );
 }
 
-/// The seat-order participants of the next `RoundStarting` (RND-11).
+/// The participants of the next `RoundStarting`, in first-mover order (PRO-18).
 async fn round_participants(events: &mut mpsc::Receiver<EngineEvent>) -> Vec<PlayerId> {
     while let Some(event) = events.recv().await {
         if let EngineEvent::RoundStarting { participants, .. } = event {
@@ -1051,4 +1154,333 @@ async fn await_status(
         }
     }
     panic!("event channel closed before the PlayerStatus event")
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_lob_13_a_mid_round_leave_forfeits_and_ends_the_match() {
+    // REQ: LOB-17, PRS-10, FIN-1, T-LOB-13
+    // Round 0 has started, so the `Leave` lands mid-round: no `Input` was ever
+    // accepted, and the round ends because the `PlayerLeft` tick is the fake's
+    // single finishing tick.
+    let (handle, mut events) = spawn(3, 3);
+    ready_and_start(&handle).await;
+    let mut rounds = Vec::new();
+    let mut order = Vec::new();
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::RoundStarting { round_index: 0, .. }) => {
+                order.push("starting");
+                handle
+                    .send(Command::Leave { player: player(2) })
+                    .await
+                    .expect("leave mid-round");
+            }
+            Some(EngineEvent::PlayerStatus {
+                player: flagged,
+                status: PlayerStatus::Removed,
+            }) if flagged == player(2) => {
+                order.push("removed");
+            }
+            Some(EngineEvent::RoundFinished(record)) => {
+                order.push("round-finished");
+                rounds.push(record);
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    // LOB-17: the leave is Removed at once, before the interrupted round is
+    // recorded, not at the next start.
+    assert_eq!(order, vec!["starting", "removed", "round-finished"]);
+    // The interrupted round is still scored (LOB-17), and it is the only one:
+    // the match ends at once instead of running slots 1 and 2.
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].round_index, 0);
+    assert_eq!(result.rounds.len(), 1);
+    assert!(result.ended_early);
+    assert_eq!(
+        result
+            .rounds
+            .iter()
+            .filter(|round| round.status == RoundStatus::Forfeit)
+            .count(),
+        0,
+        "a mid-round leave is not a forfeit round (RND-14)"
+    );
+    // PRS-10, FIN-1: the remaining player wins, the leaver keeps their points but
+    // ranks last because Removed is terminal (PRS-4).
+    assert_eq!(result.final_ranking[0].player, player(1));
+    assert_eq!(result.final_ranking[0].rank, 1);
+    assert_eq!(result.final_ranking[1].player, player(2));
+    assert_eq!(result.final_ranking[1].standing, Standing::Removed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_lob_13_a_leave_between_rounds_ends_the_match_at_once() {
+    // REQ: LOB-17, PRS-10, RND-15, T-LOB-13
+    // The leave lands during `ROUND_BREAK`, when no runner exists.
+    let (handle, mut events) = spawn(3, 3);
+    ready_and_start(&handle).await;
+    let mut rounds = Vec::new();
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::RoundStarting { participants, .. }) => {
+                handle
+                    .send(Command::Input {
+                        player: participants[0],
+                        action: GameAction(Vec::new()),
+                        lag_credit_ms: 0,
+                        received_at: Instant::now(),
+                    })
+                    .await
+                    .expect("finish the round");
+            }
+            Some(EngineEvent::RoundFinished(record)) => {
+                rounds.push(record);
+                if rounds.len() == 1 {
+                    // RND-15: this is the break between slot 0 and slot 1.
+                    handle
+                        .send(Command::Leave { player: player(2) })
+                        .await
+                        .expect("leave between rounds");
+                }
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(result.rounds.len(), 1);
+    assert!(result.ended_early);
+    assert_eq!(result.final_ranking[0].player, player(1));
+    assert_eq!(result.final_ranking[0].rank, 1);
+    assert_eq!(result.final_ranking[1].standing, Standing::Removed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_mth_4_absent_starts_are_forfeit_wins() {
+    // REQ: RND-14, RND-3, SCR-11, T-MTH-4
+    // K = 3, so the absent player keeps playing and every later slot is forfeit.
+    // A three-round match where A wins round 0 and B is absent at the starts of
+    // rounds 1 and 2, so A wins both by forfeit for 12 points each.
+    let (handle, mut events) = spawn(3, 3);
+    ready_and_start(&handle).await;
+    let mut records = Vec::new();
+    let mut loser = None;
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::RoundStarting { participants, .. }) => {
+                handle
+                    .send(Command::Input {
+                        player: participants[0],
+                        action: GameAction(Vec::new()),
+                        lag_credit_ms: 0,
+                        received_at: Instant::now(),
+                    })
+                    .await
+                    .expect("finish the round");
+            }
+            Some(EngineEvent::RoundFinished(record)) => {
+                if record.round_index == 0 {
+                    // Round 0 is played, so one player takes place 1 and the
+                    // other place 2; the runner-up is the one who stays away.
+                    loser = record
+                        .placements
+                        .iter()
+                        .find(|(_, place, _)| *place != 1)
+                        .map(|(player, _, _)| *player);
+                    if let Some(loser) = loser {
+                        handle
+                            .send(Command::Connection {
+                                player: loser,
+                                connected: false,
+                            })
+                            .await
+                            .expect("away from the rest of the match");
+                    }
+                }
+                records.push(record);
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    let loser = loser.expect("round 0 placed both players");
+    let winner = if loser == player(1) {
+        player(2)
+    } else {
+        player(1)
+    };
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].status, RoundStatus::Scored);
+    for record in &records[1..] {
+        // RND-14: no game is selected or started for a forfeit round.
+        assert_eq!(record.status, RoundStatus::Forfeit);
+        assert!(record.game.is_none());
+        assert_eq!(record.attempts, 0);
+        assert_eq!(record.forfeited, vec![loser]);
+        // RND-11: the record keeps seat order, so the *present* player's seat
+        // decides where the winning placement lands.
+        assert_eq!(record.participants, vec![player(1), player(2)]);
+        let expected = if winner == player(1) {
+            vec![(player(1), 1, 12), (player(2), 2, 0)]
+        } else {
+            vec![(player(1), 2, 0), (player(2), 1, 12)]
+        };
+        assert_eq!(record.placements, expected);
+    }
+    // T-MTH-4: A's three wins total 36 and the absent player scores nothing.
+    let totals = |id: PlayerId| {
+        result
+            .final_ranking
+            .iter()
+            .find(|entry| entry.player == id)
+            .expect("both seats are in the ranking")
+            .total_points
+    };
+    assert_eq!(totals(winner), 36);
+    assert_eq!(totals(loser), 0);
+    // The ranking is in seat order (state order), so look each entry up by its
+    // rank instead of indexing (FIN-1).
+    let first = result
+        .final_ranking
+        .iter()
+        .find(|entry| entry.rank == 1)
+        .expect("one player ranks first");
+    let last = result
+        .final_ranking
+        .iter()
+        .find(|entry| entry.rank == 2)
+        .expect("one player ranks second");
+    assert_eq!(first.player, winner);
+    assert_eq!(last.player, loser);
+    assert_eq!(last.standing, Standing::InMatch);
+    // No slot ended the match early: the forfeits consumed the remaining slots.
+    assert!(!result.ended_early);
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_mth_4_both_absent_is_skipped_not_forfeited() {
+    // REQ: RND-3, RND-14, SCR-9, T-MTH-4
+    // Nobody Present at a round start is a skip, not a forfeit. Round 0 is
+    // played by both players and they go Away inside it, so slot 1 starts with
+    // no participant at all (RND-14).
+    let (handle, mut events) = spawn(2, 3);
+    ready_and_start(&handle).await;
+    let mut played_round_zero = false;
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::RoundStarting {
+                round_index: 0,
+                participants,
+                ..
+            }) => {
+                played_round_zero = true;
+                handle
+                    .send(Command::Input {
+                        player: participants[0],
+                        action: GameAction(Vec::new()),
+                        lag_credit_ms: 0,
+                        received_at: Instant::now(),
+                    })
+                    .await
+                    .expect("finish round 0");
+                for id in [1, 2] {
+                    handle
+                        .send(Command::Connection {
+                            player: player(id),
+                            connected: false,
+                        })
+                        .await
+                        .expect("both away");
+                }
+            }
+            Some(EngineEvent::RoundStarting { round_index: 1, .. }) => {
+                panic!("RND-2: a slot with no participant must not start a game");
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    assert!(played_round_zero);
+    assert_eq!(result.rounds.len(), 2);
+    assert_eq!(result.rounds[0].status, RoundStatus::Scored);
+    let skipped = &result.rounds[1];
+    assert_eq!(
+        skipped.status,
+        RoundStatus::Skipped(SkipReason::NotEnoughPlayers)
+    );
+    // RND-12.2, RND-14: a skipped slot starts no game and is not a forfeit.
+    assert!(skipped.game.is_none());
+    assert_eq!(skipped.attempts, 0);
+    assert!(skipped.placements.is_empty());
+    assert!(skipped.forfeited.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_mth_5_the_next_presence_check_waits_for_the_round_break() {
+    // REQ: RND-1, RND-15, DEC-75, T-MTH-5
+    let (handle, mut events) = spawn(2, 3);
+    ready_and_start(&handle).await;
+    let mut finished_at = None;
+    let mut started_at = Vec::new();
+    let mut participants = Vec::new();
+    let result = loop {
+        match events.recv().await {
+            Some(EngineEvent::RoundStarting {
+                participants: seats,
+                ..
+            }) => {
+                started_at.push(Instant::now());
+                participants.push(seats.clone());
+                handle
+                    .send(Command::Input {
+                        player: seats[0],
+                        action: GameAction(Vec::new()),
+                        lag_credit_ms: 0,
+                        received_at: Instant::now(),
+                    })
+                    .await
+                    .expect("finish the round");
+            }
+            Some(EngineEvent::RoundFinished(record)) => {
+                if record.round_index == 0 {
+                    finished_at = Some(Instant::now());
+                    // RND-15: presence keeps updating during the break, so a
+                    // player who reconnects here plays the next slot.
+                    for connected in [false, true] {
+                        handle
+                            .send(Command::Connection {
+                                player: player(2),
+                                connected,
+                            })
+                            .await
+                            .expect("presence during the break");
+                    }
+                }
+            }
+            Some(EngineEvent::MatchFinished(report)) => break report,
+            Some(_) => {}
+            None => panic!("event channel closed before the report"),
+        }
+    };
+    assert_eq!(result.rounds.len(), 2);
+    assert_eq!(started_at.len(), 2, "two slots started");
+    // RND-15, DEC-75: the break separates the recorded round from the next
+    // presence check by exactly `ROUND_BREAK`.
+    assert_eq!(
+        started_at[1] - finished_at.expect("round 0 finished"),
+        ROUND_BREAK,
+        "the next presence check happens exactly ROUND_BREAK later"
+    );
+    // RND-15: the reconnect landed inside the break, so it counts.
+    assert_eq!(
+        participants[1],
+        vec![player(1), player(2)],
+        "a player who reconnects during the break is a participant (RND-15)"
+    );
 }

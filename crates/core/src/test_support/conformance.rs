@@ -26,10 +26,10 @@ pub fn generic_script(players: &[PlayerId]) -> Vec<(u64, GameInput)> {
     let mut script = Vec::new();
     for step in 0..4u64 {
         script.push((step * 1_000, GameInput::TimeAdvanced));
-        if let Some(player) = players.last() {
-            if step % 2 == 1 {
-                script.push((step * 1_000 + 1, GameInput::PlayerLeft(*player)));
-            }
+        if let Some(player) = players.last()
+            && step % 2 == 1
+        {
+            script.push((step * 1_000 + 1, GameInput::PlayerLeft(*player)));
         }
     }
     script

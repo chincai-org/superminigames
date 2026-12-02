@@ -1,7 +1,7 @@
 # Traceability (generated, do not edit)
 
 Generated from `spec/SPEC.md` by `spec/traceability.py`.
-MUST requirements: 120. Uncovered: 0.
+MUST requirements: 128. Uncovered: 0.
 
 | Requirement | Verified by |
 |---|---|
@@ -61,16 +61,21 @@ MUST requirements: 120. Uncovered: 0.
 | PRO-14 | tests: T-PRO-6 |
 | PRO-15 | tests: T-PRO-7, T-SRV-3, T-SRV-3 |
 | PRO-16 | tests: T-PRO-7 |
+| PRO-17 | tests: T-PRO-8, T-PRO-9 |
+| PRO-18 | tests: T-PRO-11 |
+| PRO-19 | tests: T-PRO-10 |
+| PRO-20 | tests: T-SRV-8 |
 | PRS-4 | tests: T-SCR-9, T-PRS-4 |
 | PRS-6 | tests: T-PRS-1, T-PRS-8, T-PRS-11 |
 | PRS-7 | tests: T-PRS-8 |
 | PRS-8 | tests: T-PRS-7 |
-| PRS-11 | tests: T-GAM-7 |
+| PRS-11 | tests: T-GAM-6 |
 | REP-2 | tests: T-REP-1, T-GME-10 |
 | RND-9 | tests: T-SCR-6 |
-| RND-11 | tests: T-MTH-3, T-GME-8 |
+| RND-11 | tests: T-PRO-11, T-MTH-3, T-GME-8 |
 | RND-12 | tests: T-FLR-1 |
 | RND-13 | tests: T-PRS-9, T-PRS-10 |
+| RND-15 | tests: T-MTH-5 |
 | RNG-1 | tests: T-RNG-1 |
 | RNG-4 | tests: T-RNG-5 |
 | RNG-5 | tests: T-RNG-2 |
@@ -85,18 +90,21 @@ MUST requirements: 120. Uncovered: 0.
 | SEC-2 | tests: T-SEC-1, T-SEC-2, T-SEC-3 |
 | SEC-3 | tests: T-PERF-3, T-SEC-4 |
 | SEC-5 | tests: T-SEC-4, T-SEC-5 |
+| SEC-6 | tests: T-SEC-3, T-SEC-17 |
 | SEC-7 | tests: T-SEC-6, T-SEC-9 |
 | SEC-19 | tests: T-SEC-14, T-SEC-15 |
 | SEC-20 | tests: T-SEC-11, T-SEC-12 |
 | SEC-21 | tests: T-SEC-13 |
 | SEC-22 | tests: T-SEC-16 |
+| SEC-23 | tests: T-SEC-14 |
 | SRV-2 | tests: T-SRV-6 |
 | SRV-4 | tests: T-SRV-2 |
 | SRV-5 | tests: T-SRV-3 |
 | SRV-7 | tests: T-SRV-7 |
+| SRV-12 | tests: T-SRV-9 |
 | STO-1 | tests: T-WSP-1; CI: CI-1 |
 | STO-6 | tests: T-STO-1 |
-| TMR-1 | tests: T-TMR-8 |
+| TMR-1 | tests: T-TMR-8, T-TMR-9 |
 | TMR-2 | tests: T-TMR-6 |
 | TMR-4 | tests: T-TMR-1, T-TMR-2 |
 | TMR-5 | tests: T-PRS-7 |

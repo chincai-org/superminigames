@@ -1,3 +1,9 @@
+//! The engine actor: the command loop, the section 12.1 phase machine, the
+//! event channel and the ARC-10 overload path (ARC-2..ARC-10, LOB-16, LOB-17).
+//!
+//! The decision rules themselves live in `superminigames-logic`; this crate owns
+//! the async shell that drives them with `tokio::time::Instant` only (CI-2).
+
 #![forbid(unsafe_code)]
 
 pub mod actor;

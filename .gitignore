@@ -4,3 +4,5 @@ verus.zip
 
 .env
 *.pem
+.codegraph/
+crates/server/fuzz/corpus/

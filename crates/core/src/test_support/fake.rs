@@ -33,7 +33,7 @@ pub struct FakeGameConfig {
     /// Number of `TimeAdvanced` ticks after which the game finishes; `None`
     /// means it never finishes on its own.
     pub ticks_to_finish: Option<u32>,
-    /// Seat the game eliminates by its own rules while play continues (T-GAM-7).
+    /// Seat the game eliminates by its own rules while play continues (T-GAM-6).
     pub eliminated: Option<usize>,
     /// The place the eliminated seat is reported with.
     pub eliminated_place: u8,

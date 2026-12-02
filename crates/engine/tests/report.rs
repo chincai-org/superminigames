@@ -90,6 +90,7 @@ fn t_typ_1_round_record_holds_a_scored_and_a_skipped_round() {
         status: RoundStatus::Scored,
         placements: vec![(player(0), 1, 12), (player(1), 2, 0)],
         round_disqualified: Vec::new(),
+        forfeited: Vec::new(),
         removed_this_round: Vec::new(),
         replay: None,
     };
@@ -104,6 +105,7 @@ fn t_typ_1_round_record_holds_a_scored_and_a_skipped_round() {
         status: RoundStatus::Skipped(SkipReason::NotEnoughPlayers),
         placements: Vec::new(),
         round_disqualified: vec![(player(1), DisqualificationReason::LeftRound)],
+        forfeited: Vec::new(),
         removed_this_round: vec![player(1)],
         replay: None,
     };

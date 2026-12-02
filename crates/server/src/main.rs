@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
+//! Thin binary over [`superminigames_server::run`] (T3.2).
 
-mod auth;
-mod config;
-mod email;
-mod http;
-mod limits;
-mod lobby;
-mod matchmaker;
-mod metrics;
-mod storage;
-mod supervisor;
-mod ws;
+use std::process::ExitCode;
 
-fn main() {}
+fn main() -> ExitCode {
+    match superminigames_server::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("superminigames-server: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

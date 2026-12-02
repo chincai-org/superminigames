@@ -25,8 +25,8 @@ use superminigames_core::outcome::{DisqualificationReason, PlayerOutcome};
 use superminigames_engine::presence::{RECONNECT_GRACE, apply_round_start};
 use superminigames_engine::report::{PlayerState, PlayerStatus, RoundStatus, SkipReason, Standing};
 use superminigames_engine::round::{
-    LAG_CAP_MS, LAG_TOTAL_CAP_MS, RoundEvent, RoundInputError, RoundRunner, RoundStep,
-    START_ATTEMPTS,
+    CLOCK_SLACK_MS, LAG_CAP_MS, LAG_TOTAL_CAP_MS, RoundEvent, RoundInputError, RoundRunner,
+    RoundStep, START_ATTEMPTS, forfeit_record,
 };
 use superminigames_engine::selection::{RoundPick, pick};
 use tokio::time::{Instant, advance};
@@ -457,6 +457,42 @@ fn t_rnd_9_missing_outcomes_fill_left_round_and_timer_expired() {
     assert_eq!(
         timed_record.placements,
         vec![(player(1), 1, 12), (player(2), 2, 0)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_prs_6_a_forfeit_record_keeps_seat_order() {
+    // REQ: RND-11, RND-14, SCR-6, SCR-11, T-PRS-6
+    // Seat 1 is the present winner, so a record built from "present first" would
+    // put them at index 0 and break RND-11's seat order for records and ties.
+    let participants = [player(1), player(2)];
+    let mut states = states(&participants);
+
+    let record = forfeit_record(&mut states, 0, player(2), Vec::new());
+
+    assert_eq!(record.status, RoundStatus::Forfeit);
+    assert_eq!(
+        record.participants,
+        vec![player(1), player(2)],
+        "RND-11: records use seat order, not the winner's seat first"
+    );
+    assert_eq!(
+        record.placements,
+        vec![(player(1), 2, 0), (player(2), 1, 12)],
+        "RND-14, SCR-6: the present player takes place 1 and 12 points"
+    );
+    assert_eq!(
+        record.forfeited,
+        vec![player(1)],
+        "RND-14: the absent InMatch players are named in seat order"
+    );
+    assert!(record.round_disqualified.is_empty());
+    assert_eq!(record.game, None);
+    assert_eq!(record.attempts, 0);
+    assert_eq!(
+        states.iter().map(|state| state.total_points).sum::<u32>(),
+        12,
+        "SCR-11: a forfeit round awards `6 * n` in total"
     );
 }
 
@@ -1751,5 +1787,87 @@ async fn t_tmr_4_a_grace_expiring_at_the_deadline_is_not_ticked() {
             .on_connection(player(2), false, round_start + Duration::from_millis(120))
             .is_empty(),
         "presence cannot change past the deadline"
+    );
+}
+
+/// A game that keeps its own player clocks (CLK-1) and finishes on its first
+/// tick, so a tick at the last flag instant can be observed (TMR-9).
+fn clocked_flag_factory() -> Box<dyn Game> {
+    Box::new(
+        FakeGame::builder("clockedflag", "ClockedFlag")
+            .time_model(TimeModel::PlayerClocks)
+            .finish_after_ticks(1)
+            .wakeups(vec![0])
+            .build(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_tmr_9_the_flag_rule_fires_before_the_hard_cap() {
+    // REQ: TMR-1, TMR-11, CLK-1, DEC-67, T-TMR-9
+    // DEC-67: a `PlayerClocks` round gets `CLOCK_SLACK_MS` of slack on top of the
+    // time limit, so the game's own flag rule always fires before the cap.
+    const TIME_LIMIT_MS: u64 = 60_000;
+    // CLK-1: the two clocks total `time_limit_ms`; TMR-11: each player may also
+    // be given `LAG_TOTAL_CAP_MS` of lag credit. That sum is the latest instant
+    // the flag rule can need.
+    let last_flag_ms = TIME_LIMIT_MS + 2 * u64::from(LAG_TOTAL_CAP_MS);
+
+    let registry = TestRegistry::from_factories(&[clocked_flag_factory]);
+    let participants = [player(1), player(2)];
+    let round_start = Instant::now();
+    let mut runner = RoundRunner::start_at(
+        &pick_round(&registry, 0),
+        &participants,
+        0,
+        TIME_LIMIT_MS,
+        false,
+        round_start,
+    )
+    .expect("initialize succeeds");
+
+    // TMR-1, DEC-67: the cap carries exactly the documented slack.
+    assert_eq!(
+        runner.deadline(),
+        round_start + Duration::from_millis(TIME_LIMIT_MS + CLOCK_SLACK_MS)
+    );
+    assert!(
+        CLOCK_SLACK_MS > 2 * u64::from(LAG_TOTAL_CAP_MS),
+        "the slack must cover the whole lag budget the two clocks can be extended by"
+    );
+
+    // The latest possible flag instant is still inside the round, and a tick
+    // there reaches the game: TMR-1 forbids the cap from ending it first.
+    let flag_at = round_start + Duration::from_millis(last_flag_ms);
+    assert!(flag_at < runner.deadline());
+    let step = runner.tick_advanced(flag_at);
+    assert!(
+        step.finished,
+        "the flag tick must reach the game before the hard cap (TMR-1)"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_tmr_9_a_round_deadline_game_gets_no_slack() {
+    // REQ: TMR-1, DEC-67
+    // A game with no clocks of its own has no flag rule to protect, so the cap
+    // is the plain limit.
+    const TIME_LIMIT_MS: u64 = 60_000;
+    let registry = TestRegistry::from_factories(&[endless_factory]);
+    let participants = [player(1), player(2)];
+    let round_start = Instant::now();
+    let runner = RoundRunner::start_at(
+        &pick_round(&registry, 0),
+        &participants,
+        0,
+        TIME_LIMIT_MS,
+        false,
+        round_start,
+    )
+    .expect("initialize succeeds");
+
+    assert_eq!(
+        runner.deadline(),
+        round_start + Duration::from_millis(TIME_LIMIT_MS)
     );
 }

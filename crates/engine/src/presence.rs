@@ -114,6 +114,17 @@ impl ReconnectGrace {
         }
     }
 
+    /// Drops a player's pending grace without requiring it to have expired
+    /// (LOB-17).
+    ///
+    /// A `Leave` mid-match is final, so the grace deadline that a plain
+    /// disconnect would have kept must go with it; otherwise a later `expire`
+    /// would tick `PlayerLeft` a second time for a player the actor already
+    /// marked Removed.
+    pub fn cancel(&mut self, player: PlayerId) {
+        self.away.retain(|(away, _)| *away != player);
+    }
+
     /// Removes and returns the players whose grace has expired at `now` (PRS-6).
     ///
     /// Each player is returned exactly once: the entry is dropped as it is

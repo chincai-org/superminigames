@@ -28,7 +28,7 @@ use crate::report::{
     LobbySnapshot, MatchReport, PlayerState, PlayerStatus, RoundRecord, RoundStatus, SkipReason,
     Standing,
 };
-use crate::round::{RoundEvent, RoundInputError, RoundRunner, StartFailed};
+use crate::round::{RoundEvent, RoundInputError, RoundRunner, StartFailed, forfeit_record};
 use crate::selection::{first_mover_seat, opening_bit, pick};
 
 /// The inbox depth used by [`spawn_engine`] unless the server overrides
@@ -38,6 +38,10 @@ pub const INBOX_CAPACITY: usize = 256;
 /// The outbound event depth (ARC-8). Tests override it through
 /// [`spawn_engine_with_event_capacity`] to drive the ARC-10 overload path.
 pub const DEFAULT_EVENT_CAPACITY: usize = 64;
+
+/// How long the actor pauses between two round slots so players see the result
+/// and can reconnect before the next presence check (SCP-4, RND-15, DEC-75).
+pub const ROUND_BREAK: Duration = Duration::from_secs(5);
 
 /// A command the server sends to one actor (TYP-1, ARC-2).
 #[derive(Clone, Debug)]
@@ -259,6 +263,7 @@ pub fn spawn_engine_with_event_capacity(
         overloaded: false,
         game_wake: None,
         slot_away_announced: Vec::new(),
+        left_mid_match: false,
     };
     let _task = tokio::spawn(actor.run(receiver));
     Ok(EngineHandle {
@@ -299,6 +304,9 @@ struct Actor {
     /// (PRS-12). `seed_disconnected` must not repeat those events at `InRound`
     /// (RND-13), so they are filtered when the grace is seeded.
     slot_away_announced: Vec<PlayerId>,
+    /// Set by a `Leave` during the match (LOB-17). Together with one InMatch
+    /// player left, it ends the match after the interrupted round is recorded.
+    left_mid_match: bool,
 }
 
 impl Actor {
@@ -358,9 +366,8 @@ impl Actor {
             return false;
         }
         tracing::debug!(host = ?self.host, "lobby expired while idle (LOB-16)");
-        self.phase = Phase::Cancelled;
-        self.publish(EngineEvent::PhaseChanged(Phase::Cancelled));
-        true
+        // LOB-16, DEC-71: the timeout is a table trigger, not a direct write.
+        self.advance(PhaseTrigger::IdleTimeout).is_ok()
     }
 
     /// Applies one command and publishes what it changed (ARC-3, ARC-5).
@@ -374,7 +381,10 @@ impl Actor {
                 if self.in_lobby() {
                     self.apply_lobby(now, |lobby, now| lobby.leave(player, now))
                 } else if self.phase == Phase::Starting || self.phase == Phase::RoundFinished {
-                    self.set_connected(player, false);
+                    // LOB-17: a `Leave` after `StartMatch` forfeits the match
+                    // whether a slot is starting or just recorded; there is no
+                    // round to tick, so the match ends here.
+                    self.leave_match(player, now);
                     Ok(())
                 } else {
                     self.handle_round_command(Command::Leave { player }, self.current_round)
@@ -478,14 +488,32 @@ impl Actor {
                 return;
             }
             if self.phase != Phase::Starting {
+                // LOB-17: a `Leave` during the break before a slot moves the phase
+                // through the table; there is nothing left to run.
+                if matches!(self.phase, Phase::MatchFinished | Phase::Cancelled) {
+                    return;
+                }
                 self.cancel_match();
                 return;
             }
             if !self.run_slot(inbox, round_index).await {
                 return;
             }
+            if self.overloaded {
+                return;
+            }
             if self.phase == Phase::RoundFinished && self.rounds.len() < self.config.rounds as usize
             {
+                // RND-15: the break is part of `RoundFinished`; the next slot's
+                // presence snapshot is taken when it ends (RND-1).
+                self.run_round_break(inbox).await;
+                if self.overloaded {
+                    return;
+                }
+                if self.phase != Phase::RoundFinished {
+                    // LOB-17: a `Leave` during the break ended the match.
+                    return;
+                }
                 let _ = self.advance(PhaseTrigger::MoreSlotsRemain);
             }
             if self.overloaded {
@@ -509,8 +537,7 @@ impl Actor {
                     Ok(())
                 }
                 Command::Leave { player } => {
-                    self.set_connected(player, false);
-                    self.announce_starting_presence(player, false);
+                    self.leave_match(player, Instant::now());
                     Ok(())
                 }
                 Command::Input { .. } => Err(EngineError::Input(InputError::NotInRound)),
@@ -523,9 +550,136 @@ impl Actor {
         }
     }
 
+    /// Stops the match now (ARC-5).
+    ///
+    /// The phase reaches `Cancelled` through the section 12.1 table, never by a
+    /// direct write. A lobby in progress uses the `Cancel` row; every other live
+    /// phase stops because the actor had to abandon the slot it was driving,
+    /// which is the overload row (ARC-10, DEC-71).
     fn cancel_match(&mut self) {
-        self.phase = Phase::Cancelled;
-        self.publish(EngineEvent::PhaseChanged(Phase::Cancelled));
+        let trigger = if self.phase == Phase::Lobby {
+            PhaseTrigger::Cancel
+        } else {
+            PhaseTrigger::Overload
+        };
+        if self.advance(trigger).is_err() {
+            tracing::warn!(phase = ?self.phase, "no section 12.1 transition to Cancelled");
+        }
+    }
+
+    /// LOB-17: a `Leave` after `StartMatch` forfeits the match.
+    ///
+    /// The player becomes `Removed` at once and `PlayerStatus::Removed` is
+    /// published. A round in progress ticks `GameInput::PlayerLeft` with no grace
+    /// and is then scored normally; because that leave is what will end the
+    /// match, `left_mid_match` tells [`finish_slot`](Self::finish_slot) to go to
+    /// `MatchFinished` instead of another slot (PRS-10, section 12.1). With no
+    /// round running — a slot is starting, or one was just recorded — there is
+    /// nothing to tick, so the match ends here.
+    fn leave_match(&mut self, player: PlayerId, now: Instant) {
+        // A repeated `Leave`, an unknown player, or a player already Removed is
+        // not a new forfeit and must not publish again (LOB-17: Removed is final).
+        if !self.set_removed(player) {
+            return;
+        }
+        self.publish(EngineEvent::PlayerStatus {
+            player,
+            status: PlayerStatus::Removed,
+        });
+        if self.runner.is_some() {
+            self.left_mid_match = true;
+            let round_index = self.current_round;
+            let events = match self.runner.as_mut() {
+                Some(runner) => runner.forfeit(player, now),
+                None => Vec::new(),
+            };
+            self.publish_round_events(round_index, events);
+            return;
+        }
+        // No round to finish, so the match ends at once when no opponent is left
+        // (PRS-10); otherwise the next slot's presence check sees the removal.
+        if self.in_match_count() <= 1 {
+            self.end_match_early(PhaseTrigger::MatchForfeited);
+        }
+    }
+
+    /// Marks a player `Removed` at once (LOB-17). Returns `false` when there is
+    /// nothing to do: an unknown player, or one already `Removed`.
+    fn set_removed(&mut self, player: PlayerId) -> bool {
+        match self
+            .states
+            .iter_mut()
+            .find(|state| state.player.id == player)
+        {
+            Some(state) if state.standing == Standing::InMatch => {
+                state.standing = Standing::Removed;
+                state.connected = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The number of players still in the match (RND-2, PRS-10).
+    fn in_match_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|state| state.standing == Standing::InMatch)
+            .count()
+    }
+
+    /// Ends the match before its slots are done (RND-2, LOB-17, PRS-10).
+    ///
+    /// `trigger` is the section 12.1 row that ends it; the report is published
+    /// here because no slot is left to do it.
+    fn end_match_early(&mut self, trigger: PhaseTrigger) {
+        self.ended_early = true;
+        if self.advance(trigger).is_err() {
+            self.cancel_match();
+        }
+        self.publish_report();
+    }
+
+    /// RND-15: waits `ROUND_BREAK` between two slots, applying presence and
+    /// `Leave` commands as they arrive.
+    ///
+    /// The break ends early when a `Leave` ends the match, so the caller checks
+    /// the phase before starting the next slot.
+    async fn run_round_break(&mut self, inbox: &mut mpsc::Receiver<Envelope>) {
+        let due = tokio::time::sleep(ROUND_BREAK);
+        tokio::pin!(due);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut due => return,
+                envelope = inbox.recv() => {
+                    let Some(envelope) = envelope else {
+                        return;
+                    };
+                    self.last_command = Instant::now();
+                    let leave = matches!(envelope.command, Command::Leave { .. });
+                    let result = match envelope.command {
+                        Command::Connection { player, connected } => {
+                            self.set_connected(player, connected);
+                            self.announce_starting_presence(player, connected);
+                            Ok(())
+                        }
+                        Command::Leave { player } => {
+                            self.leave_match(player, Instant::now());
+                            Ok(())
+                        }
+                        Command::Input { .. } => {
+                            Err(EngineError::Input(InputError::NotInRound))
+                        }
+                        _ => Err(EngineError::Lobby(LobbyError::WrongState)),
+                    };
+                    let _ = envelope.reply.send(result);
+                    if self.overloaded || (leave && self.phase != Phase::RoundFinished) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     async fn run_slot(&mut self, inbox: &mut mpsc::Receiver<Envelope>, round_index: u32) -> bool {
@@ -545,14 +699,12 @@ impl Actor {
             .count()
             <= 1
         {
-            self.ended_early = true;
-            if self.advance(PhaseTrigger::PresenceCheckFailed).is_err() {
-                self.cancel_match();
-                return false;
-            }
-            self.publish_report();
+            // RND-2: the end condition fired before this slot was run.
+            self.end_match_early(PhaseTrigger::PresenceCheckFailed);
             return false;
         }
+        // RND-3, RND-14: with exactly one InMatch player Present and at least one
+        // other InMatch player absent, that player wins the round by forfeit.
         let participants = self
             .states
             .iter()
@@ -560,6 +712,18 @@ impl Actor {
             .map(|s| s.player.id)
             .collect::<Vec<_>>();
         if participants.len() < 2 {
+            let in_match_count = self
+                .states
+                .iter()
+                .filter(|s| s.standing == Standing::InMatch)
+                .count();
+            // RND-14: one InMatch player Present with another InMatch player
+            // absent is a forfeit; no player Present is a skip below.
+            if let [winner] = participants.as_slice()
+                && in_match_count > 1
+            {
+                return self.record_forfeit(round_index, *winner, start.removed.clone());
+            }
             return self.skip_slot(
                 round_index,
                 participants,
@@ -727,9 +891,10 @@ impl Actor {
                     })),
                 }
             }
+            // LOB-17: the player is Removed at once and the running round ticks
+            // `PlayerLeft` with no grace, then finishes normally.
             Command::Leave { player } => {
-                self.set_connected(player, false);
-                self.round_connection(player, false, round_index);
+                self.leave_match(player, Instant::now());
                 Ok(())
             }
             Command::Connection { player, connected } => {
@@ -931,7 +1096,7 @@ impl Actor {
                     self.events.try_send(EngineEvent::RoundStarting {
                         round_index,
                         game: runner.game_id().clone(),
-                        participants: runner.participants().to_vec(),
+                        participants: runner.first_mover_order().to_vec(),
                         time_limit_secs: self.config.round_time_limit_secs,
                     }),
                     Err(mpsc::error::TrySendError::Full(_))
@@ -985,8 +1150,7 @@ impl Actor {
                 Ok(())
             }
             Command::Leave { player } => {
-                self.set_connected(player, false);
-                self.announce_starting_presence(player, false);
+                self.leave_match(player, Instant::now());
                 Ok(())
             }
             Command::Input { .. } => Err(EngineError::Input(InputError::NotInRound)),
@@ -1037,26 +1201,58 @@ impl Actor {
             status,
             placements: Vec::new(),
             round_disqualified: Vec::new(),
+            forfeited: Vec::new(),
             removed_this_round: removed,
             replay: None,
         };
         self.finish_slot(record)
     }
 
+    /// RND-14: records a forfeit round instead of starting a game.
+    ///
+    /// It is a slot outcome, so it uses the same `Starting → RoundFinished` row
+    /// as a skip (section 12.1). No game is selected or started, so
+    /// `games_started` does not change.
+    fn record_forfeit(
+        &mut self,
+        round_index: u32,
+        present: PlayerId,
+        removed: Vec<PlayerId>,
+    ) -> bool {
+        if self.advance(PhaseTrigger::SlotSkipped).is_err() {
+            self.cancel_match();
+            return false;
+        }
+        let record = forfeit_record(&mut self.states, round_index, present, removed);
+        self.finish_slot(record)
+    }
+
+    /// Records a finished slot and decides whether the match continues (MTH-1).
+    ///
+    /// Returns `true` when another slot follows. The match ends on the last slot
+    /// (MTH-2), or at once after a `Leave` that left one InMatch player, so the
+    /// remaining player is ranked first with no further slot (LOB-17, PRS-10).
     fn finish_slot(&mut self, record: RoundRecord) -> bool {
         self.phase = Phase::RoundFinished;
         self.publish(EngineEvent::RoundFinished(record.clone()));
         self.rounds.push(record);
-        if self.rounds.len() >= self.config.rounds as usize {
-            if self.advance(PhaseTrigger::LastSlotProcessed).is_err() {
-                self.cancel_match();
-                return false;
-            }
-            self.publish_report();
-            false
+        let last_slot = self.rounds.len() >= self.config.rounds as usize;
+        let trigger = if last_slot {
+            PhaseTrigger::LastSlotProcessed
+        } else if self.left_mid_match && self.in_match_count() <= 1 {
+            PhaseTrigger::MatchForfeited
         } else {
-            true
+            return true;
+        };
+        if trigger == PhaseTrigger::MatchForfeited {
+            self.ended_early = true;
         }
+        if self.advance(trigger).is_err() {
+            self.cancel_match();
+            return false;
+        }
+        self.publish_report();
+        false
     }
 
     fn publish_report(&mut self) {
@@ -1083,12 +1279,16 @@ impl Actor {
 
     /// ARC-10: mark the terminal phase and end, dropping the event channel.
     fn finish_overloaded(&mut self) {
+        // ARC-10: the channel is already gone, so the phase change is only
+        // bookkeeping for the report and for any later command.
+        if matches!(self.phase, Phase::MatchFinished | Phase::Cancelled) {
+            return;
+        }
         tracing::warn!(host = ?self.host, "engine event channel full; cancelling (ARC-10)");
-        self.phase = Phase::Cancelled;
-        // ARC-10: overload is the one transition section 12.1 does not model as
-        // a command, so the terminal phase is announced directly. The actor
-        // ends next, so no later command can observe an inconsistent lobby.
-        self.publish(EngineEvent::PhaseChanged(Phase::Cancelled));
+        // DEC-71: overload is a section 12.1 row, not a direct phase write.
+        if self.advance(PhaseTrigger::Overload).is_err() {
+            tracing::error!(phase = ?self.phase, "overload had no Cancelled transition");
+        }
     }
 }
 

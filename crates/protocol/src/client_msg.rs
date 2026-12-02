@@ -1,4 +1,4 @@
-//! Client to server messages (PRO-5, PRO-6, PRO-16).
+//! Client to server messages (PRO-5, PRO-6, PRO-16, PRO-20).
 //!
 //! Every type here is untrusted input, so each one rejects unknown fields
 //! (PRO-16). That is why the settings update is a protocol-owned struct rather
@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use superminigames_core::config::{GameFilterMode, MatchConfig};
 use superminigames_core::game::GameAction;
-use superminigames_core::ids::LobbyId;
+use superminigames_core::ids::{JoinCode, LobbyId};
 
 /// The host's match settings on the wire: `MatchConfig` without `seed` (PRO-16).
 ///
@@ -83,6 +83,29 @@ pub struct SettingsUpdate {
     pub visibility: Option<LobbyVisibility>,
 }
 
+/// Which lobby a client wants to join (PRO-6, PRO-20).
+///
+/// A public lobby is named by the id printed in `PublicLobbies`; a private one
+/// by its code alone. Both are untrusted input, so the server resolves either to
+/// `InvalidJoinCode` when it is unknown or wrong, and a code never reveals
+/// whether a lobby exists (PRO-20). The variants are `snake_case` on the wire,
+/// matching the other protocol value enums (`LobbyVisibility`, `ErrorCode`).
+///
+/// A wire code is only ever compared for exact equality, so `JoinCode`'s
+/// validating constructor is not a wire invariant: a client may send a
+/// well-formed frame whose code is the wrong length or alphabet, and the server
+/// answers `InvalidJoinCode` rather than `MalformedMessage` (LOB-3, PRO-20).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LobbyRef {
+    /// A public lobby, by the id from `PublicLobbies` (PRO-20).
+    Id(LobbyId),
+    /// A private lobby, by its join code (PRO-20).
+    ///
+    /// Decoding does not validate the code; see the type doc above.
+    Code(JoinCode),
+}
+
 /// Everything a client can send (PRO-6).
 ///
 /// There is no score, place, outcome or timestamp message anywhere in this type,
@@ -98,14 +121,10 @@ pub enum ClientMessage {
         /// Whether the lobby is listed (PRO-6).
         visibility: LobbyVisibility,
     },
-    /// Join an existing lobby (PRO-6).
+    /// Join an existing lobby (PRO-6, PRO-20).
     JoinLobby {
-        /// Which lobby (PRO-6).
-        lobby_id: LobbyId,
-        /// The code, required for a private lobby. It stays a `String` so a
-        /// malformed code is a typed `InvalidJoinCode`, never a value that
-        /// bypassed `JoinCode`'s validating constructor (LOB-3, SEC-10).
-        code: Option<String>,
+        /// Which lobby: an id from the list, or a private code (PRO-20).
+        target: LobbyRef,
     },
     /// List the open public lobbies (PRO-6, SRV-5).
     ListPublicLobbies,

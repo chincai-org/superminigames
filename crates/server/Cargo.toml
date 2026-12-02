@@ -8,3 +8,78 @@ publish = false
 superminigames-core = { path = "../core" }
 superminigames-engine = { path = "../engine" }
 superminigames-protocol = { path = "../protocol" }
+
+# HTTP, WebSocket and TLS (spec 1.1; the allowlist additions are recorded in
+# spec/SPEC.md section 1.1 and scripts/check-deps.sh).
+axum = { version = "0.8", features = ["ws"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "logging", "tls12"] }
+# `default-features = false` + `ring` keeps one crypto provider in the whole
+# binary; sqlx's `tls-rustls-ring` feature pins the same provider.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# PRO-10 (T3.4): `axum`'s upgrade hands the socket over as its own `Error`,
+# so the frame-size error the transport raises is only reachable through this
+# type. Same version `axum` already builds, `default-features = false` because
+# only the error enum is used.
+tungstenite = { version = "0.29", default-features = false }
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "sync",
+    "signal",
+    "io-util",
+] }
+# CI-5 / PERF-10: trace and debug are compiled out of release builds.
+tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# SEC-2, SEC-6, SEC-11, SEC-15: Argon2id, SHA-256 tokens, parameterized SQL and
+# the OS CSPRNG.
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+rand = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+# SEC-4 NFKC password normalization and SEC-6/SEC-19/SEC-20 URL-safe tokens.
+# Both are already in the lock graph transitively; spec 1.1 lists them for this
+# crate.
+base64 = "0.22"
+unicode-normalization = "0.1"
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
+    "postgres",
+    "macros",
+    "migrate",
+    "chrono",
+    "uuid",
+    "json",
+] }
+lettre = { version = "0.11", default-features = false, features = [
+    "smtp-transport",
+    "builder",
+    "tokio1",
+    "tokio1-rustls",
+    # lettre's `rustls` path needs an explicit provider and root store; the whole
+    # workspace uses one `ring` provider (M3 dependency ruling).
+    "ring",
+    "webpki-roots",
+    "hostname",
+    "pool",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "rt-multi-thread", "macros", "time", "net", "io-util"] }
+# Shared test tooling (scripts/check-deps.sh): JSON HTTP bodies and temp certs.
+serde_json = "1"
+tempfile = "3"
+proptest = "1"
+# Server-only dev tooling: a real WebSocket client for the gateway tests.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

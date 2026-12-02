@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO accounts (id, username, password_hash, email, email_verified_at)\n               VALUES ($1, $2::text::citext, $3, $4::text::citext, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e88cdda4bfc4a5999485a14ce7967dece23a35f8d8ff406650f1019ec5661da"
+}

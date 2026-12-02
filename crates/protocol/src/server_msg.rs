@@ -1,4 +1,4 @@
-//! Server to client messages (PRO-7, PRO-9, PRO-14, PRO-15).
+//! Server to client messages (PRO-7, PRO-9, PRO-14, PRO-15, PRO-17, PRO-19).
 //!
 //! These are projections of engine state, not engine state itself: the seed, the
 //! RNG state and replay logs never appear here (PRO-4, SRV-10), and a join code
@@ -22,7 +22,8 @@ pub struct Seat {
 /// The whole lobby, sent on every change (PRO-7, TYP-1).
 ///
 /// The config is the code-free, seed-free [`LobbyConfig`], so a snapshot can
-/// never leak the match seed before the match ends (SRV-10).
+/// never leak the match seed before the match ends (SRV-10, PRO-19). Privacy is
+/// a single `bool`, never the code itself (PRO-15, PRO-19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LobbySnapshot {
     /// Which lobby.
@@ -102,6 +103,23 @@ pub enum SkipReason {
     InvalidReport,
     /// The game failed fatally or panicked (GAM-5).
     GameAborted,
+}
+
+/// Why a lobby was closed for its seated players (PRO-7, PRO-17).
+///
+/// The four wire names are fixed by PRO-17; each maps to one of the ways a lobby
+/// ends without a finished match (LOB-10, LOB-11, LOB-16, LOB-17, ARC-10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LobbyClosedReason {
+    /// The host left the lobby, which cancels it (LOB-11).
+    HostLeft,
+    /// The lobby received no command for `LOBBY_IDLE_TIMEOUT` (LOB-16).
+    IdleTimeout,
+    /// The host cancelled the lobby (LOB-10), or the match ended early (LOB-17).
+    Cancelled,
+    /// The server shed this lobby under overload (ARC-10).
+    Overload,
 }
 
 /// The engine phase as a client sees it (PRO-14).
@@ -205,6 +223,21 @@ pub enum ServerMessage {
         /// The game's own opaque encoding (GAM-5, PRO-1).
         payload: Payload,
     },
+    /// A game rejected this player's input (PRO-7, PRO-17).
+    ///
+    /// Sent only to the player whose input was rejected; it mirrors the engine's
+    /// `GameEvent::InputRejected` (GAM-13, PRO-17).
+    InputRejected {
+        /// Slot index from `0`.
+        round_index: u32,
+        /// The rejecting game's reason text (GAM-13, PRO-17).
+        reason: String,
+    },
+    /// The lobby was closed for every connected seated player (PRO-7, PRO-17).
+    LobbyClosed {
+        /// Which of the four closures fired (PRO-17).
+        reason: LobbyClosedReason,
+    },
     /// A round was scored (PRO-7, RND-10).
     RoundScored {
         /// Slot index from `0`.
@@ -213,8 +246,10 @@ pub enum ServerMessage {
         placements: Vec<Placement>,
         /// Points this round earned (SCR-6).
         points: Vec<PlayerPoints>,
+        /// The absent players in a forfeit round; empty for a played round
+        /// (RND-14, PRO-7).
+        forfeit: Vec<PlayerId>,
     },
-
     /// A round was skipped (PRO-7, RND-6).
     RoundSkipped {
         /// Slot index from `0`.

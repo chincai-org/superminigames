@@ -29,6 +29,8 @@ pub enum ErrorCode {
     ServerBusy,
     /// The player already sits in a lobby or a queue (SRV-11, MAT-4).
     AlreadyInLobby,
+    /// The named lobby no longer exists (PRO-8, PRO-20).
+    LobbyNotFound,
 
     // ---- HTTP auth endpoints (PRO-8, section 21) ----
     /// Wrong username or password (SEC-5).
@@ -53,7 +55,7 @@ pub enum ErrorCode {
     NotHost,
     /// Both seats are taken (LOB-4).
     LobbyFull,
-    /// The join code is unknown or malformed (LOB-3).
+    /// The join code is unknown or malformed (LOB-3, PRO-20).
     InvalidJoinCode,
     /// Someone is ready, so settings are frozen (LOB-6).
     SettingsLocked,
@@ -87,6 +89,7 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::ServerBusy => "server_busy",
             Self::AlreadyInLobby => "already_in_lobby",
+            Self::LobbyNotFound => "lobby_not_found",
             Self::InvalidCredentials => "invalid_credentials",
             Self::InvalidUsername => "invalid_username",
             Self::WeakPassword => "weak_password",

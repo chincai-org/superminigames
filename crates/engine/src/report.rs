@@ -68,7 +68,12 @@ pub enum SkipReason {
 /// Whether a round scored points or was skipped (TYP-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundStatus {
+    /// A game produced a valid result for every present participant (SCR-1).
     Scored,
+    /// One present InMatch player won by forfeit because every other InMatch
+    /// player was absent at the round start (RND-14). No game was selected.
+    Forfeit,
+    /// The slot awarded no points (RND-3, RND-6, SCR-9).
     Skipped(SkipReason),
 }
 
@@ -97,6 +102,9 @@ pub struct RoundRecord {
     pub placements: Vec<(PlayerId, u8, u32)>,
     /// Round disqualifications only; not a `Standing` (PRS-8, section 12.3).
     pub round_disqualified: Vec<(PlayerId, DisqualificationReason)>,
+    /// Absent InMatch players in a forfeit round: they take the places below the
+    /// present winner and score 0 (RND-14). Empty for every other status.
+    pub forfeited: Vec<PlayerId>,
     /// Players removed at this slot's round start (PRS-3).
     pub removed_this_round: Vec<PlayerId>,
     /// Present only when `EngineOptions.record_replays` is set (REP-3).

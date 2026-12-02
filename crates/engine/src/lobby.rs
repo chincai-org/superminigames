@@ -113,7 +113,8 @@ impl Lobby {
         if self.phase != Phase::Lobby || !self.is_idle(now) {
             return false;
         }
-        if let Some(phase) = next_phase(self.phase, PhaseTrigger::Cancel) {
+        // LOB-16, DEC-71: the timeout is its own table trigger.
+        if let Some(phase) = next_phase(self.phase, PhaseTrigger::IdleTimeout) {
             self.phase = phase;
             true
         } else {

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select token_hash as \"token_hash!\" from email_tokens where kind = 'reset'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "token_hash!",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "email_tokens",
+            "name": "token_hash"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "58dac833a8f4389806e77981c346b41965889f2885d7030b3d2b365731ecd95d"
+}

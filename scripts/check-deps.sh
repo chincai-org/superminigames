@@ -87,9 +87,30 @@ ALLOWED_NORMAL = {
         "argon2",
         "sha2",
         "lettre",
+        # Added by the orchestrator for M3 (user-approved 2026): JSON HTTP
+        # bodies, typed errors, structured logging, TLS termination and WS
+        # framing. `rustls` is the only TLS provider; `tokio-rustls` is its
+        # tokio adapter and `axum`'s public `serve::Listener` trait avoids
+        # hyper/hyper-util/axum-server.
+        "serde",
+        "serde_json",
+        "thiserror",
+        "tracing-subscriber",
+        "tokio-rustls",
+        "futures-util",
+        # Spec 1.1 server row: NFKC password normalization (SEC-4) and the
+        # URL-safe 256-bit tokens of SEC-6/SEC-19/SEC-20.
+        "base64",
+        "unicode-normalization",
+        # PRO-10 (T3.4): the WebSocket transport error type, so an oversize
+        # frame is answered `MalformedMessage` instead of a bare close. The
+        # same version `axum` already pulls in; added with user approval and
+        # recorded in spec/PLAN.md's crate table by the same decision.
+        "tungstenite",
     },
-    # spec 1.1: game crates are allowed too (UIX-9); added below once the
-    # workspace package names are known.
+    # spec 1.1: game crates are allowed too (UIX-9, WSP-4); added below once the
+    # workspace package names are known. The server registers the same crates
+    # (WSP-4), so it is granted them there too.
     "superminigames-client": {"superminigames-protocol", "superminigames-core"},
 }
 
@@ -104,6 +125,13 @@ SHARED_TOOLING = {
     "serde_json",
 }
 
+# Extra dev/build-only tooling, per crate (kind == dev|build only). Unlike
+# SHARED_TOOLING these are not generic: they exist because a specific crate's
+# tests need a real peer (the server tests need a WebSocket client).
+DEV_TOOLING = {
+    "superminigames-server": {"tokio-tungstenite"},
+}
+
 
 def is_game(name):
     return name.startswith(GAME_PREFIX)
@@ -112,6 +140,10 @@ def is_game(name):
 package_names = [package["name"] for package in metadata["packages"]]
 game_crates = {name for name in package_names if is_game(name)}
 ALLOWED_NORMAL["superminigames-client"] |= game_crates
+# WSP-4/WSP-10: the server binary registers every game crate, so it may depend on
+# them too. They are added here rather than in the literal above because the
+# package names are only known once `cargo metadata` has run.
+ALLOWED_NORMAL["superminigames-server"] |= game_crates
 
 failures = []
 checked = 0
@@ -142,7 +174,11 @@ for package in metadata["packages"]:
                 f"each game owns its rules and the Game trait is the only shared interface"
             )
         elif kind in ("dev", "build"):
-            if child not in SHARED_TOOLING and child not in allowed_normal:
+            if (
+                child not in SHARED_TOOLING
+                and child not in allowed_normal
+                and child not in DEV_TOOLING.get(parent, set())
+            ):
                 may = ", ".join(sorted(allowed_normal))
                 rule = (
                     f"{parent} MAY depend only on {may}"

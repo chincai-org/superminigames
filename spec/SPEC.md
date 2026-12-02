@@ -18,9 +18,9 @@ This document merges the match rules spec and the Rust implementation spec. Matc
 ## 1. Scope and workspace
 
 - SCP-1: The deliverable is a Rust workspace: a deterministic match engine, a network server, wire-protocol types shared by server and clients, a client integration layer, and one crate per mini-game.
-- SCP-2: Out of scope: UI design and the choice of UI framework for web/desktop/mobile, database engine and schema, OAuth or guest login, the choice of email provider (SMTP is assumed), multi-region deployment, and deployment tooling. The rules of the five initial games are in section 22; later games are specified separately.
+- SCP-2: Out of scope: visual design and the choice of UI framework for web/desktop/mobile, database engine and schema, OAuth or guest login, the choice of email provider (SMTP is assumed), multi-region deployment, and deployment tooling. The rules of the five initial games are in section 22; UI behavior is in section 23; later games are specified separately.
 - SCP-3: Design goals: keep game logic deterministic where possible; separate game rules from network code; make rounds restartable and testable; keep UI independent of engine logic; let web, desktop and mobile clients reuse one protocol.
-- SCP-4: Constants: `MIN_PLAYERS = 2`, `MAX_PLAYERS = 2` (Confirmed: 2 players only for now; the scoring functions stay defined for 2 to 4, SCR-12), `START_ATTEMPTS = 4`, `POINTS_SCALE = 12`, `INBOX_CAPACITY = 256`, `PROTOCOL_VERSION = 1`, `LAG_CAP_MS = 1000`, `LAG_TOTAL_CAP_MS = 10_000`, `LOBBY_IDLE_TIMEOUT = 600` seconds, `RECONNECT_GRACE = 30` seconds.
+- SCP-4: Constants: `MIN_PLAYERS = 2`, `MAX_PLAYERS = 2` (Confirmed: 2 players only for now; the scoring functions stay defined for 2 to 4, SCR-12), `START_ATTEMPTS = 4`, `POINTS_SCALE = 12`, `INBOX_CAPACITY = 256`, `PROTOCOL_VERSION = 1`, `LAG_CAP_MS = 1000`, `LAG_TOTAL_CAP_MS = 10_000`, `LOBBY_IDLE_TIMEOUT = 600` seconds, `RECONNECT_GRACE = 30` seconds, `CLOCK_SLACK_MS = 21_000` (= `2 * LAG_TOTAL_CAP_MS + CLOCK_GRACE_MS`), `ROUND_BREAK = 5` seconds.
 
 ### 1.1 Crates
 
@@ -30,19 +30,20 @@ This document merges the match rules spec and the Rust implementation spec. Matc
 | `superminigames-core` | Ids, config types, the `Game` trait and game-facing types, outcomes, thin scoring adapters over `logic`, shared RNG helpers, shared errors. | `logic`, `serde`, `serde_bytes`, `thiserror`, `uuid`, `rand_core`, `rand_chacha` | `tokio`, any I/O crate, wall-clock time, OS randomness |
 | `superminigames-protocol` | Wire types: `Envelope`, `ClientMessage`, `ServerMessage`, `ErrorCode`, version constant. | `core`, `serde`, `serde_bytes`, `rmp-serde`, `uuid`, `serde_json` (only behind an optional `json` debug feature) | `tokio`, `axum`, `engine`, `server` |
 | `superminigames-engine` | Lobby and match state machine, game selection, round runner, timers, presence, score aggregation, replay recording. | `core`, `logic`, `tokio` (sync, time, macros, rt), `rand_core`, `rand_chacha`, `thiserror`, `tracing`, `serde` | `axum`, `sqlx`, `protocol`, `chrono`, wall-clock time, OS randomness |
-| `superminigames-server` | Transport, session and auth boundary, hosting one engine actor per lobby, join codes, persistence, metrics. | `engine`, `protocol`, `core`, `axum`, `rustls`, `tokio`, `sqlx`, `tracing`, `uuid`, `chrono`, `rand`, `argon2`, `sha2`, `lettre` | `client` |
+| `superminigames-server` | Transport, session and auth boundary, hosting one engine actor per lobby, join codes, persistence, metrics. | `engine`, `protocol`, `core`, `axum`, `rustls`, `tokio`, `sqlx`, `tracing`, `uuid`, `chrono`, `rand`, `argon2`, `sha2`, `lettre`, `serde`, `serde_json`, `tokio-rustls`, `tower`, `tower-http`, `unicode-normalization`, `base64`, game crates (to register them, WSP-4) | `client` |
 | `superminigames-client` | Client-side integration layer: state mirror, command helpers, bindings used by web, desktop and mobile wrappers. | `protocol`, `core`, game crates (for legal-move hints, UIX-9) | `engine`, `server`, `tokio` runtime assumptions that break WASM |
 | `superminigames-games/<name>` | One crate per mini-game, implementing `Game` for exactly that game. | `core`, `rand_chacha`, `rand_core` | `engine`, `server`, `protocol`, `tokio`, other game crates |
 
 - WSP-1: Layers MUST stay separate. Game rules live only in game crates. Match orchestration lives only in `engine`. Networking lives only in `server`. UI lives only in client wrappers. Persistence lives only in the server's storage module.
-- WSP-2: Dependency direction is: `core` depends on `logic`; games and `protocol` depend on `core`; `engine` depends on `core` and `logic`; `server` depends on `engine`, `protocol`, `core`; `client` depends on `protocol` and `core`. No cycles.
+- WSP-2: Dependency direction is: `core` depends on `logic`; games and `protocol` depend on `core`; `engine` depends on `core` and `logic`; `server` depends on `engine`, `protocol`, `core` and the game crates; `client` depends on `protocol`, `core` and, for move hints, the game crates. No cycles.
 - WSP-3: `core` and `protocol` SHOULD compile for `wasm32-unknown-unknown` so browser clients reuse them.
 - WSP-4: Each game crate exposes `pub fn create() -> Box<dyn Game>` matching `GameFactory` (section 3). The server binary registers every game with the `GameRegistry` at startup.
 - WSP-5: `core` MUST NOT contain game rules. It contains only types, the `Game` trait, thin scoring adapters over `logic`, and the shared RNG helpers.
 - WSP-6: CI MUST enforce the dependency rules in the table (for example with `cargo-deny` bans or a `cargo tree` check). See T-WSP-1.
-- WSP-7: The browser frontend, desktop wrapper and mobile wrapper are separate projects that consume `protocol` and `client`; they are out of scope here.
+- WSP-7: The browser frontend lives in `web/` and the desktop and mobile wrapper in `apps/tauri/`. They consume `protocol` and `client`; their behavior is specified in section 23.
 - WSP-8: Strongly typed ids MUST be newtypes, never raw strings: `PlayerId`, `LobbyId`, `MatchId`, `GameId`.
 - WSP-9: **Game-owned rules.** No rules code is shared between game crates, and game crates do not depend on each other. `core` has no rules, no draw logic and no clock logic. Each game implements its own legality, termination, draw, repetition and clock functions. The `Game` trait is the only unified interface, and what the match consumes from a game is its result (`result()` mapped to places, SCR-3).
+- WSP-10: The `MAY depend on` column is the expected set. Any other production dependency needs an entry in the decision log (section 18). Test-only dependencies are unrestricted (SCP-3).
 
 ## 2. Glossary
 
@@ -243,7 +244,7 @@ pub struct LobbySnapshot {
 }
 
 pub enum SkipReason {
-    NotEnoughPlayers, // fewer than 2 participants
+    NotEnoughPlayers, // no participant present
     EmptyPool,        // no eligible game
     StartFailed,      // all START_ATTEMPTS failed
     NoResults,        // every participant ended with NoResult
@@ -251,7 +252,7 @@ pub enum SkipReason {
     GameAborted,      // game returned GameError::Fatal or panicked
 }
 
-pub enum RoundStatus { Scored, Skipped(SkipReason) }
+pub enum RoundStatus { Scored, Forfeit, Skipped(SkipReason) }
 
 pub struct ReplayLog {
     pub game: GameId,
@@ -269,6 +270,7 @@ pub struct RoundRecord {
     pub status: RoundStatus,
     pub placements: Vec<(PlayerId, u8, u32)>, // (player, place, points); empty if Skipped
     pub round_disqualified: Vec<(PlayerId, DisqualificationReason)>,
+    pub forfeited: Vec<PlayerId>,             // absent InMatch players in a forfeit round (RND-14)
     pub removed_this_round: Vec<PlayerId>,
     pub replay: Option<ReplayLog>,            // only when EngineOptions.record_replays
 }
@@ -349,7 +351,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - LOB-1: The player who creates the lobby becomes the host and holds seat 0. The host is a player and MUST press Ready like everyone else.
 - LOB-2: A lobby holds at most `MAX_PLAYERS` players, which is 2 for now (Confirmed; see SCR-12). A join attempt when full MUST fail with `LobbyFull`.
 - LOB-3: Visibility is `Public` or `Private(JoinCode)`. A join to a private lobby MUST fail with `InvalidJoinCode` if the code is missing or not an exact (case-sensitive) match. Code generation and rate limiting belong to the server (SRV-4).
-- LOB-4: Lobby commands (`Join`, `Leave`, `SetReady`, `UpdateSettings`, `Cancel`, `StartMatch`) are accepted only in `Phase::Lobby`; otherwise they MUST fail with `LobbyError::WrongState`. Exceptions: `Leave` and `Connection` are also handled during a match (section 8).
+- LOB-4: Lobby commands (`Join`, `Leave`, `SetReady`, `UpdateSettings`, `Cancel`, `StartMatch`) are accepted only in `Phase::Lobby`; otherwise they MUST fail with `LobbyError::WrongState`. Exceptions: `Leave` (LOB-17) and `Connection` (section 8) are also handled during a match.
 - LOB-5: Any seated player MAY set Ready or unready any number of times while the phase is `Lobby`.
 - LOB-6: **Settings lock.** `UpdateSettings` (rounds, time limit, K, filter, visibility, join code) MUST be accepted only from the host and only while no seated player is Ready. If any player is Ready, it MUST fail with `SettingsLocked`. When all players have unreadied, settings unlock again. The match seed is not a setting: it is supplied by the server at `StartMatch` (LOB-9, SRV-10).
 - LOB-7: At `StartMatch` the settings lock permanently (phase leaves `Lobby`).
@@ -366,6 +368,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - LOB-14: No new players may join after `StartMatch`. Returning after leaving is handled only through presence (section 8), not through `Join`.
 - LOB-15: In `Phase::Lobby`, `Connection { connected: false }` for a seated player MUST be treated exactly like `Leave` for that player. A `Connection { connected: true }` for an unseated player is ignored.
 - LOB-16: **Idle lobbies.** A lobby in `Phase::Lobby` that receives no command for `LOBBY_IDLE_TIMEOUT` MUST be cancelled by the actor (phase `Cancelled`), so abandoned lobbies do not leak tasks.
+- LOB-17: **Leave during a match (Confirmed).** `Leave` after `StartMatch` forfeits the match: the player becomes Removed at once and the engine emits `PlayerStatus::Removed`. If a round is in progress, the engine ticks `GameInput::PlayerLeft` with no grace and finishes that round normally; the match then ends at once (RND-2) and the remaining player is ranked first (FIN-1). A Removed player cannot return.
 
 ## 5. Match and round flow
 
@@ -374,7 +377,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 
 - RND-1: Phase `Starting`. Presence check and removal (PRS-2, PRS-3).
 - RND-2: If the number of InMatch players is 1 or fewer, go to `MatchFinished` now (before running this slot). Set `ended_early = true`.
-- RND-3: Participants = InMatch players that are Present, in seat order. If fewer than 2, record `Skipped(NotEnoughPlayers)` and go to `RoundFinished`.
+- RND-3: Participants = InMatch players that are Present, in seat order. With 2 or more, continue. If exactly 1 InMatch player is Present and at least 1 other InMatch player is absent, that player wins the round by forfeit (RND-14). If none is Present, record `Skipped(NotEnoughPlayers)` and go to `RoundFinished`.
 - RND-4: Build the pool (section 6). If empty, record `Skipped(EmptyPool)` and go to `RoundFinished`.
 - RND-5: Select one game and derive the game seed (section 6).
 - RND-6: Attempts (section 10). Each attempt creates a fresh instance from the factory and calls `initialize`. On success go to `InRound`. After all attempts fail, record `Skipped(StartFailed)` and go to `RoundFinished`.
@@ -386,6 +389,8 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - RND-11: Every participant MUST be passed to `initialize` in first-mover order: `players[0]` moves first (RNG-11). Records and tie ordering use seat order.
 - RND-12: The board game MUST be fully reset every round: every attempt uses a fresh instance from the factory, and the engine MUST NOT carry any game state between rounds or attempts.
 - RND-13: Disconnects between the presence snapshot and the start of play: for every participant whose `connected` flag is `false` right after a successful `initialize`, the engine starts their reconnect grace at `at_ms = 0` (PRS-6). If every participant's grace has expired, the engine MUST end the round immediately (treat as the deadline, TMR-4).
+- RND-14: **Forfeit (Confirmed).** When exactly one InMatch player is Present at a round start and another InMatch player is absent, the engine records a forfeit round: the present player takes place 1 and the absent InMatch players share the places below, scored by SCR-6 with `n` = the number of InMatch players (12 points for the present player and 0 for the absent one in a 2-player match). No game is selected or started, `games_started` does not change, and the record is `RoundStatus::Forfeit` with the absent players in `forfeited`.
+- RND-15: After a round is recorded, the engine MUST wait `ROUND_BREAK` before starting the next slot (not after the last one). `Connection` events keep updating presence during the break, and the presence snapshot (RND-1) is taken when the break ends.
 - MTH-3: When the phase becomes `MatchFinished` (after the last slot, or by RND-2), the engine MUST produce a `MatchReport` with the final ranking (FIN-1) and emit `EngineEvent::MatchFinished`.
 
 ## 6. Game selection and randomness
@@ -399,7 +404,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - RNG-1: The RNG MUST be `rand_chacha::ChaCha8Rng`. No other RNG algorithm is permitted for selection or for games.
 - RNG-2: The key is built from a seed: 32 bytes, with the seed's 8 little-endian bytes in positions 0..8 and zeros elsewhere. Seed 0 means an all-zero key. Use `from_seed`, not `seed_from_u64`.
 - RNG-3: Each round uses its own stream: the selection RNG for round k is the keyed RNG with `set_stream(k as u64)` before the first draw. The pick for round k therefore depends only on (seed, k, pool).
-- RNG-4: Selection MUST use exactly one `uniform_index` call per round that reaches selection. Skipped rounds (`NotEnoughPlayers`, `EmptyPool`) make no draw.
+- RNG-4: Selection MUST use exactly one `uniform_index` call per round that reaches selection. Skipped and forfeit rounds (`NotEnoughPlayers`, `EmptyPool`, forfeit) make no draw.
 - RNG-5: Index sampling MUST use this rejection-sampling algorithm (do NOT use `gen_range` or any `Distribution`, whose output may change between crate versions). The helpers live in `superminigames-core` as the single shared implementation:
 
 ```rust
@@ -435,16 +440,17 @@ pub fn uniform_index(rng: &mut ChaCha8Rng, n: usize) -> usize {
 - RNG-8: Engine logic MUST NOT depend on `HashMap` or `HashSet` iteration order. Use `BTreeMap`, `BTreeSet` or sorted `Vec`.
 - RNG-9: The golden tests (T-RNG-1, T-RNG-6) MUST exist and MUST pass in CI.
 - RNG-10: **Game seed.** For round k, `game_seed` is the first `next_u64()` of `chacha_from_seed(config.seed, u64::MAX - k as u64)`. It is computed once per round, after selection, and passed to `Game::initialize` on every attempt. The selection stream and the game-seed stream never collide because `rounds <= 100`.
-- RNG-11: **First mover.** At `StartMatch` the engine computes `opening = chacha_from_seed(config.seed, 1 << 63).next_u64() & 1`. It keeps `games_started`, the number of rounds that reached `InRound`. The first mover of a game is the participant at seat `(opening + games_started) & 1`, so the first game's first mover is random and the role then alternates every game that starts. Skipped rounds do not change the alternation. (For more than 2 players the rule is defined together with the first multi-player game.)
+- RNG-11: **First mover.** At `StartMatch` the engine computes `opening = chacha_from_seed(config.seed, 1 << 63).next_u64() & 1`. It keeps `games_started`, the number of rounds that reached `InRound`. The first mover of a game is the participant at seat `(opening + games_started) & 1`, so the first game's first mover is random and the role then alternates every game that starts. Skipped and forfeit rounds do not change the alternation. (For more than 2 players the rule is defined together with the first multi-player game.)
 
 ## 7. Timers and the in-round loop
 
-- TMR-1: Each round has one hard deadline. When the phase becomes `InRound` (immediately after a successful `initialize`), the engine captures `round_start = tokio::time::Instant::now()` and sets `deadline = round_start + time_limit`. `at_ms` is the number of whole milliseconds between `round_start` and the moment the event was received: for `Input`, the server-supplied `received_at` (never earlier than `round_start`); for every other event, the moment the engine dequeues it. The engine MUST keep `at_ms` non-decreasing across ticks (`at_ms = max(at_ms, previous at_ms)`), so inbox queuing delay is not charged to a mover.
+- TMR-1: Each round has one hard deadline. When the phase becomes `InRound` (immediately after a successful `initialize`), the engine captures `round_start = tokio::time::Instant::now()` and sets `deadline = round_start + time_limit`; for a `PlayerClocks` game it adds `CLOCK_SLACK_MS`, so the game's own clocks (including lag credit and the flag grace) always end the game before the hard cap. `at_ms` is the number of whole milliseconds between `round_start` and the moment the event was received: for `Input`, the server-supplied `received_at` (never earlier than `round_start`); for every other event, the moment the engine dequeues it. The engine MUST keep `at_ms` non-decreasing across ticks (`at_ms = max(at_ms, previous at_ms)`), so inbox queuing delay is not charged to a mover.
 - TMR-2: While `InRound`, the actor MUST wait on these at once: its inbox, `sleep_until(deadline)`, the earliest reconnect-grace expiry of an away participant, and (if the game returns `Some(t)` from `next_wakeup_ms`) `sleep_until(round_start + t ms)`. For each event:
   - `Input` from a participant who has not left this round: call `tick(at_ms, GameInput::Player { .. })` and forward the returned events as `EngineEvent::Game`.
   - `Input` from a non-participant: reply `InputError::NotParticipant`. From a participant who left this round: reply `InputError::PlayerLeftRound`.
   - `Connection { connected: false }` for a participant: mark them away and start their grace (PRS-6). `Connection { connected: true }` within the grace: mark them present again.
   - A participant's grace expires: mark them left this round and call `tick(at_ms, GameInput::PlayerLeft(id))` (PRS-6).
+  - `Leave` from a participant: mark them Removed and call `tick(at_ms, GameInput::PlayerLeft(id))` with no grace (LOB-17).
   - The game's wake-up time is reached: call `tick(at_ms, GameInput::TimeAdvanced)`. After every tick, re-read `next_wakeup_ms`.
   - Any lobby command: reply `LobbyError::WrongState`.
 - TMR-3: After every successful tick, if `is_finished()` is `true`, the round ends immediately and the engine calls `result()` (no timer expiry).
@@ -468,7 +474,7 @@ pub fn uniform_index(rng: &mut ChaCha8Rng, n: usize) -> usize {
 - PRS-7: A player whose grace has expired does NOT rejoin the running round: their inputs for the rest of that round MUST be rejected (`PlayerLeftRound`) even if they reconnect, and they may play again from the next round start, subject to PRS-5. A disconnect in `Phase::Lobby` has no grace (LOB-15).
 - PRS-8: Round disqualification (timer expiry or leaving mid-round) MUST NOT change `Standing` and MUST NOT change `absent_streak`. Only round-start checks change the streak.
 - PRS-9: Round-disqualified players still count as InMatch for the match end condition.
-- PRS-10: **Match end condition.** The match ends at a round-start check (RND-2) when the number of InMatch players is 1 or fewer. The match also ends after the last slot. When the match ends early, the remaining InMatch player wins (FIN-1, Confirmed).
+- PRS-10: **Match end condition.** The match ends at a round-start check (RND-2), or immediately after a `Leave` (LOB-17), when the number of InMatch players is 1 or fewer. The match also ends after the last slot. When the match ends early, the remaining InMatch player wins (FIN-1, Confirmed).
 - PRS-11: In-game elimination is not a disqualification and MUST NOT be reported as `NoResult`. The game reports the player's normal placement or score.
 - PRS-12: Between rounds (phase `RoundFinished`, `Starting`), `Connection` commands only update the `connected` flag and emit `PlayerStatus` (`Present` or `Away`).
 
@@ -509,9 +515,9 @@ pub fn points_for_place(n: usize, place: usize, group: usize) -> u32 {
 | 4 | 12 | 8 | 4 | 0 |
 
 - SCR-8: Tie examples. n = 2, a draw (both 1st): 6 and 6. n = 4: places 1,1,3,4 give 10,10,4,0; places 1,2,2,4 give 12,6,6,0; places 1,2,3,3 give 12,8,2,2; all four tied gives 6,6,6,6.
-- SCR-9: If every participant ends with `NoResult`, the round MUST be recorded as `Skipped(NoResults)` and award 0 points to everyone. Non-participants (absent or Removed) receive 0 points for the round and are not counted in `n`.
+- SCR-9: If every participant ends with `NoResult`, the round MUST be recorded as `Skipped(NoResults)` and award 0 points to everyone. Non-participants (absent or Removed) receive 0 points for the round and are not counted in `n`, except in a forfeit round (RND-14).
 - SCR-10: Totals are `u32`. Points are added only for `Scored` rounds. All arithmetic MUST be integer; floating point MUST NOT be used anywhere in scoring or ranking.
-- SCR-11: Every `Scored` round awards exactly `6 * n` points in total, whatever the ties, so no round outweighs another.
+- SCR-11: Every `Scored` or `Forfeit` round awards exactly `6 * n` points in total, whatever the ties, so no round outweighs another.
 - SCR-12: Until games for 3 or 4 players exist, `MAX_PLAYERS = 2` and every round has `n = 2` (Confirmed). The scoring functions, tests and proofs remain defined for n in 2..=4 so that raising `MAX_PLAYERS` later needs no scoring change.
 - FIN-1: Final ranking orders all seated players by (Removed last, then `total_points` descending) and uses competition ranking over that order. Players share a rank only if they are in the same group and have equal totals (Confirmed: no tiebreaker). A Removed player therefore ranks below every player who was never Removed, whatever the totals, and when a match ends early because the other player was Removed, the remaining player is rank 1. Ties inside the output list are ordered by seat order.
 
@@ -531,7 +537,7 @@ pub fn points_for_place(n: usize, place: usize, group: usize) -> u32 {
 - ARC-1: `MatchEngine` responsibilities: manage lobby state; validate readiness; apply allow/ban filtering; select games; run rounds; enforce timers; track presence, removal and round disqualification; aggregate points; determine final ranking; record replay logs when enabled.
 - ARC-2: The engine MUST be a single-owner actor. One tokio task per lobby (and its match) owns all lobby and match state. The server sends `Command`s over a bounded `mpsc` channel, each with a `oneshot` reply carrying `Result<(), EngineError>`. No `Mutex` or `RwLock` around lobby or match state. No shared mutable state between matches.
 - ARC-3: The engine publishes `EngineEvent`s on a channel the server consumes. Every observable decision (picks, skips, removals, points) MUST be recoverable from `EngineEvent`s and the final `MatchReport` so tests can assert against them.
-- ARC-4: The engine never reads the wall clock directly; it uses `tokio::time` only (TMR-7). `chrono` is used only in the server.
+- ARC-4: The engine never reads wall-clock time; it uses `tokio::time` only (TYP-3). `chrono` is used only in the server.
 - ARC-5: The phase machine is explicit and every transition is validated (section 12). An invalid transition is a bug and MUST be a typed error, not a panic. Transition validity is decided by `next_phase` in `superminigames-logic` (section 19).
 - ARC-6: Suggested engine module layout (illustrative): `lobby.rs`, `registry.rs`, `selection.rs`, `round.rs`, `presence.rs`, `actor.rs`, `report.rs`, `error.rs`. Selection and phase-transition logic SHOULD be pure functions so they can be unit-tested without a runtime.
 - ARC-7: No global mutable state. `tracing` output MUST NOT affect behavior.
@@ -549,12 +555,15 @@ pub fn points_for_place(n: usize, place: usize, group: usize) -> u32 {
 | Lobby | StartMatch | host, at least 2 seated, all Ready, config valid | Starting (slot 0) |
 | Lobby | Cancel | host | Cancelled |
 | Lobby | host leaves or disconnects | - | Cancelled |
+| Lobby | idle timeout (LOB-16) | - | Cancelled |
+| any non-terminal phase | overload (ARC-10) | - | Cancelled |
 | Starting | presence check | InMatch <= 1 | MatchFinished |
-| Starting | slot skipped (NotEnoughPlayers, EmptyPool, StartFailed) | - | RoundFinished |
+| Starting | slot skipped or forfeited (NotEnoughPlayers, EmptyPool, StartFailed, forfeit) | - | RoundFinished |
+| Starting, RoundFinished | Leave leaves 1 InMatch player (LOB-17) | - | MatchFinished |
 | Starting | attempt succeeded | - | InRound |
 | InRound | game finished, or deadline reached, or all participants left | - | RoundFinished |
 | InRound | Fatal error or panic, or invalid result | - | RoundFinished (Skipped) |
-| RoundFinished | more slots remain | - | Starting (next slot) |
+| RoundFinished | more slots remain, after `ROUND_BREAK` (RND-15) | - | Starting (next slot) |
 | RoundFinished | last slot processed | - | MatchFinished |
 | MatchFinished, Cancelled | any | - | terminal |
 
@@ -563,7 +572,7 @@ pub fn points_for_place(n: usize, place: usize, group: usize) -> u32 {
 | Step | Outcome |
 |---|---|
 | Presence check and removal | If InMatch <= 1: MatchFinished (`ended_early`). Otherwise continue. |
-| Participants computed | If fewer than 2: Skipped(NotEnoughPlayers). |
+| Participants computed | Exactly 1 present: Forfeit (RND-14). None present: Skipped(NotEnoughPlayers). |
 | Pool computed | If empty: Skipped(EmptyPool). |
 | Selection and game seed | One selection draw (RNG-4), one game-seed draw (RNG-10). |
 | Attempt 1..4 | InitFailed or panic: retry. After attempt 4: Skipped(StartFailed). |
@@ -594,7 +603,7 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - GAM-8: `is_finished()` is monotonic (once `true`, always `true`). After the game is finished, `tick` MUST ignore further inputs and return an empty event list.
 - GAM-9: A game MAY keep a player in play after `PlayerLeft` (a future 4-player chess would continue) and MAY assign them a placement. If it does not, they are `NoResult(LeftRound)`.
 - GAM-10: `GameInput`, `GameEvent` and `GameResult` are serializable. A game's internal state SHOULD be serializable for debugging but this is not required.
-- GAM-11: Every game crate MUST pass the shared conformance tests (T-GAM-1 to T-GAM-5). `core` SHOULD provide them behind a `test-support` feature so every game crate runs the same suite.
+- GAM-11: Every game crate MUST pass the shared conformance tests (T-GAM-1 to T-GAM-6). `core` SHOULD provide them behind a `test-support` feature so every game crate runs the same suite.
 - GAM-12: A `PlayerClocks` game MUST derive its clock parameters only from `time_limit_ms` and its own constants, MUST implement `next_wakeup_ms` so the engine can wake it when a clock would run out, and MUST treat a clock reaching zero as a normal game result (usually a loss), not as an engine disqualification (TMR-10).
 - GAM-13: A move that arrives when it is not the sender's turn, or that is illegal in the current position, MUST be rejected with `GameEvent::InputRejected` and MUST NOT cost the sender clock time or any penalty. This is what makes client-side premoves safe (LAT-4).
 - REP-1: When `EngineOptions.record_replays` is `true`, the engine records a `ReplayLog` for each round that ran: `game`, `game_seed`, `players` (first-mover order), `time_limit_ms`, and every `(at_ms, GameInput)` pair in the exact order ticked, including `PlayerLeft` and `TimeAdvanced`.
@@ -608,9 +617,9 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-3: Messages encode with `rmp_serde::to_vec_named` (maps with field names), so optional fields can be added compatibly (PRO-2). Enums use serde's default external tagging.
 - PRO-4: Engine-internal state, RNG state and replay logs MUST NOT appear in protocol types. The server owns the mapping between protocol types and engine types.
 - PRO-5: The protocol is command/event based. Clients send commands. The server validates and broadcasts authoritative events. Clients MUST NOT send scores, places or outcomes; the server MUST NOT accept them.
-- PRO-6: Client to server (`ClientMessage`): `CreateLobby { config, visibility }` (`config` is a `LobbyConfig`, PRO-16), `JoinLobby { lobby_id, code }`, `ListPublicLobbies`, `JoinQueue { preset }`, `LeaveQueue`, `LeaveLobby`, `SetReady { ready }`, `UpdateSettings { update }`, `StartMatch`, `CancelLobby`, `GameInput { action }`, `Ping { nonce }`.
-- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `RoundScored { round_index, placements, points }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
-- PRO-8: Errors are structured. `ErrorCode` is an enum mapped from `LobbyError`, `InputError` and `ConfigError`, plus the server-level codes `ProtocolMismatch`, `MalformedMessage`, `RateLimited`, `ServerBusy`, `Unauthorized` and `AlreadyInLobby`, and for the HTTP auth endpoints `InvalidCredentials`, `InvalidUsername`, `WeakPassword`, `UsernameTaken`, `InvalidEmail`, `EmailNotVerified` and `InvalidToken`. `message` is human-readable text only.
+- PRO-6: Client to server (`ClientMessage`): `CreateLobby { config, visibility }` (`config` is a `LobbyConfig`, PRO-16), `JoinLobby { target }` (`target` is a `LobbyRef`, PRO-20), `ListPublicLobbies`, `JoinQueue { preset }`, `LeaveQueue`, `LeaveLobby`, `SetReady { ready }`, `UpdateSettings { update }`, `StartMatch`, `CancelLobby`, `GameInput { action }`, `Ping { nonce }`.
+- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `InputRejected { round_index, reason }`, `LobbyClosed { reason }`, `RoundScored { round_index, placements, points, forfeit }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
+- PRO-8: Errors are structured. `ErrorCode` is an enum mapped from `LobbyError`, `InputError` and `ConfigError`, plus the server-level codes `ProtocolMismatch`, `MalformedMessage`, `RateLimited`, `ServerBusy`, `Unauthorized`, `AlreadyInLobby` and `LobbyNotFound`, and for the HTTP auth endpoints `InvalidCredentials`, `InvalidUsername`, `WeakPassword`, `UsernameTaken`, `InvalidEmail`, `EmailNotVerified` and `InvalidToken`. `message` is human-readable text only.
 - PRO-9: `GameEvent::ToPlayer` payloads MUST be delivered only to that player. Broadcast payloads go to all seated players.
 - PRO-10: The server MUST reject messages larger than 64 KiB (Default) with `MalformedMessage`.
 - PRO-11: Transport is WebSocket over TLS 1.3 (SEC-1). The server MUST set `TCP_NODELAY`, MUST NOT batch or delay frames, and MUST NOT compress game frames (LAT-1).
@@ -619,6 +628,10 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-14: **Resync.** When an authenticated connection is attached to an existing lobby (first connection or reconnect), the server MUST send, in order: `LobbyState`, `Resync { phase, round_index, is_participant }`, `ScoreUpdate`, and one `PlayerStatus` per player. `phase` is one of `lobby`, `starting`, `in_round`, `round_finished`, `match_finished`, `cancelled`; `round_index` is the current or last processed slot; `is_participant` says whether this player is playing the current round (false after leaving it, PRS-7). A client that reconnects mid-round is not put back into the round and learns this from `Resync`.
 - PRO-15: `PublicLobbies` carries `PublicLobby { lobby_id, host_name, seats_taken, max_seats, rounds, round_time_limit_secs }` entries. An entry MUST NOT contain a join code, a seed, or any player id.
 - PRO-16: `LobbyConfig` is `MatchConfig` without `seed`. Client-to-server message types MUST use `#[serde(deny_unknown_fields)]`, so a `CreateLobby` or `UpdateSettings` carrying a seed is rejected as `MalformedMessage`.
+- PRO-17: **Rejections and closure.** `InputRejected { round_index, reason }` MUST be sent only to the player whose input a game rejected (it carries the engine's `GameEvent::InputRejected`). `LobbyClosed { reason }` (`host_left`, `idle_timeout`, `cancelled`, `overload`) MUST be sent to every connected seated player when a lobby is cancelled, before the server releases their connection to the lobby.
+- PRO-18: `RoundStarting.participants` MUST be in first-mover order: `participants[0]` moves first (RND-11).
+- PRO-19: **Wire mirrors.** `protocol` defines its own wire types for `LobbySnapshot`, `SkipReason`, `PlayerStatus` and `RankEntry`; the server maps between them and the engine types (PRO-4). The wire `LobbySnapshot` MUST NOT contain the match seed or a join code.
+- PRO-20: `LobbyRef` is `Id(LobbyId)` (public lobbies, from the list) or `Code(JoinCode)` (private lobbies, by code alone). An unknown code and a wrong code MUST both fail with `InvalidJoinCode`, so a code never reveals whether a lobby exists.
 
 ## 15. Server, storage, and observability
 
@@ -635,6 +648,10 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - SRV-9: The server measures round-trip time per LAT-6 and attaches `lag_credit_ms` (LAT-7) to every `Command::Input`.
 - SRV-10: **Match seed.** At `StartMatch` the server draws a fresh 64-bit seed from the OS CSPRNG and passes it in `Command::StartMatch`. A seed is never taken from client input, so no player can bias game selection or the first mover (RNG-11). The seed is not sent to clients before the match is finished. Tests and debug builds MAY inject a fixed seed through server configuration.
 - SRV-11: **One lobby per account.** A player may be seated in at most one lobby at a time. `CreateLobby` or `JoinLobby` while seated elsewhere fails with `AlreadyInLobby`. The server enforces this with an index from `PlayerId` to `LobbyId` in its lobby directory.
+- SRV-12: If a connection cannot enqueue a command because the engine inbox is full, the server MUST answer `ServerBusy` for that command and MUST NOT drop it silently.
+- SRV-13: The built web app SHOULD be served from the same host as the API (by the server or by a reverse proxy in front of both), because the session cookie is host-only (`__Host-`).
+- SRV-14: The server keeps an index from join code to lobby. Codes of live lobbies are unique: the server draws a new code on collision. `JoinLobby` by code uses this index (PRO-20).
+- SRV-15: For rate limits the client IP SHOULD be the TLS peer address; `X-Forwarded-For` is trusted only from configured proxies (`SMG_TRUSTED_PROXIES`).
 
 ### 15.2 Storage
 
@@ -649,7 +666,7 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 
 - OBS-1: Use `tracing` with structured logs. Every span and event of a match MUST include `match_id` and `lobby_id` as correlation ids.
 - OBS-2: Emit a round event log per round: index, game id, participants, attempts, status, duration.
-- OBS-3: Metrics: lobby creation count; round duration; disconnect rate; match completion rate; game selection distribution (counter per `GameId`).
+- OBS-3: Metrics: lobby creation count; round duration; disconnect rate; match completion rate; game selection distribution (counter per `GameId`); `tick_latency` histogram (LAT-2); `engine_overload_total` (ARC-10); hash pool queue depth (SEC-3).
 - OBS-4: The metrics exposition format is out of scope.
 
 ## 16. Worked example (informative)
@@ -667,7 +684,7 @@ Final ranking: A 30 (rank 1), B 18 (rank 2).
 
 Notes:
 - If a chess clock reaches zero, that is a normal loss from the game (TMR-10), not an engine disqualification.
-- With 7 or more rounds, if B stayed disconnected at the starts of rounds 4, 5 and 6: rounds 4 and 5 are `Skipped(NotEnoughPlayers)` (only A is present), B's streak reaches 3 at the round-6 start and B becomes Removed, and the match ends there with `ended_early = true`. A is ranked first because B was Removed (FIN-1).
+- With 7 or more rounds, if B stayed disconnected at the starts of rounds 4, 5 and 6: rounds 4 and 5 are won by A by forfeit, 12 points each (RND-14), B's streak reaches 3 at the round-6 start and B becomes Removed, and the match ends there with `ended_early = true`. A is ranked first because B was Removed (FIN-1).
 
 ## 17. Acceptance tests
 
@@ -691,6 +708,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-LOB-10: Given a lobby with no commands for `LOBBY_IDLE_TIMEOUT` (paused time), then the phase becomes `Cancelled` (LOB-16).
 - T-LOB-11: Given `StartMatch` with seed s, then `config.seed == s` in the `MatchReport`, and `UpdateSettings` has no seed field (LOB-6, LOB-9).
 - T-LOB-12: Given a `SetReady` and an `UpdateSettings` sent at the same time, then the outcome equals processing them in arrival order, and the loser gets its normal error (LOB-13).
+- T-LOB-13: Given a match in progress, when a participant sends `Leave` mid-round, then they are Removed at once, `PlayerLeft` is ticked without grace, the round is scored, and the match ends with the remaining player ranked first; given `Leave` between rounds, then the match ends at once (LOB-17).
 
 ### Selection and randomness
 
@@ -726,7 +744,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-PRS-3: Given a player absent at rounds 5 and 6 and connected at round 7, then the streak resets; absent again at 8 and 9 does not remove them (PRS-2).
 - T-PRS-4: Given a Removed player who reconnects at a later round start, then they are not a participant (PRS-4).
 - T-PRS-5: Given 2 InMatch players where 1 is Removed at a round start, then the phase becomes `MatchFinished` at that start with `ended_early = true`, later slots are not run, and the remaining player is rank 1 even if their total is lower (PRS-10, FIN-1).
-- T-PRS-6: Given 2 InMatch players with only 1 connected at a round start, then the round is `Skipped(NotEnoughPlayers)`, the slot is consumed, no points are awarded, and the absent player's streak increases (RND-3).
+- T-PRS-6: Given 2 InMatch players with only 1 connected at a round start, then the present player wins the round by forfeit (12 points to them, 0 to the absent player), the slot is consumed, no game starts, and the absent player's streak increases (RND-3, RND-14).
 - T-PRS-7: Given a player who timed out in a round, then they remain InMatch and `absent_streak` is unchanged (PRS-8, PRS-9, TMR-5).
 - T-PRS-8: Given a participant who disconnects and reconnects within `RECONNECT_GRACE`, then no `PlayerLeft` is ticked, the clocks are never paused, the round continues and their later inputs are accepted; given they reconnect after the grace, then their inputs are rejected with `PlayerLeftRound` (PRS-6, PRS-7).
 - T-PRS-9: Given a participant who disconnects after the presence snapshot but before `initialize` returns, then their grace starts at `at_ms = 0` and `PlayerLeft` is ticked only if they have not returned when it expires (RND-13).
@@ -743,6 +761,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-TMR-6: Given a game whose `next_wakeup_ms` returns t, then with paused time the engine ticks `TimeAdvanced` at exactly `round_start + t` and re-reads `next_wakeup_ms` after every tick (TMR-2).
 - T-TMR-7: Given inputs whose `lag_credit_ms` exceeds `LAG_CAP_MS`, or whose running total exceeds `LAG_TOTAL_CAP_MS`, then the game receives the clamped values and the replay log records them (TMR-11).
 - T-TMR-8: Given an `Input` whose `received_at` is earlier than the dequeue time, then the game receives `at_ms` computed from `received_at`, never lower than the previous tick's `at_ms` (TMR-1).
+- T-TMR-9: Given a `PlayerClocks` game where both clocks are used up and every lag credit is at its cap, then the game ends by the flag rule before the hard cap (TMR-1, CLK-1).
 
 ### Failure handling
 
@@ -758,7 +777,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-GAM-3: Given any game and malformed `GameAction` payloads (null, wrong types, huge strings), then `tick` never panics and rejects with `InputRejected` (GAM-6).
 - T-GAM-4: Given any game, when `initialize` is called twice with different seeds on the same instance, then state is fully reset (GAM-4). When it is called with an unsupported player count, then `InitFailed` (GAM-5).
 - T-GAM-5: Given any finished game, then `is_finished()` stays `true`, further ticks return no events, and `result()` contains every player (GAM-7, GAM-8).
-- T-GAM-7: Given a fake 3-player game where a player is eliminated by its rules but play continues, then the game reports a placement for that player and never `NoResult` (PRS-11).
+- T-GAM-6: Given a fake 3-player game where a player is eliminated by its rules but play continues, then the game reports a placement for that player and never `NoResult` (PRS-11).
 - T-REP-1: Given a recorded `ReplayLog` from a round, when replayed on a fresh instance, then events and `result()` equal the original (REP-2).
 
 ### Protocol
@@ -770,6 +789,10 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-PRO-5: Given a message over 64 KiB, then `MalformedMessage` (PRO-10).
 - T-PRO-6: Given a reconnect to a lobby mid-round, then the server sends `LobbyState`, `Resync` (with `is_participant = false` for a player who left the round), `ScoreUpdate`, then `PlayerStatus` per player, in that order (PRO-14).
 - T-PRO-7: Given a `CreateLobby` or `UpdateSettings` message carrying a `seed` field, then it is rejected as `MalformedMessage`; and a `PublicLobbies` entry contains none of join code, seed or player id (PRO-15, PRO-16).
+- T-PRO-8: Given a game that rejects a player's input, then only that player receives `InputRejected` (PRO-17).
+- T-PRO-9: Given a lobby that is cancelled (host leaves, idle timeout or overload), then every connected seated player receives `LobbyClosed` with the matching reason (PRO-17).
+- T-PRO-10: Given a `LobbyState` sent after `StartMatch`, then it contains neither the seed nor a join code (PRO-19, SRV-10).
+- T-PRO-11: Given a round start, then `RoundStarting.participants[0]` is the first mover (PRO-18, RND-11).
 
 ### Server and storage
 
@@ -780,6 +803,8 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-SRV-5: Given two `StartMatch` commands in two lobbies, then the seeds passed to the engines come from the server's CSPRNG and differ, and no client-supplied seed is used (SRV-10, SEC-18).
 - T-SRV-6: Given a valid session token, when a player reconnects after a disconnect, then they resume as the same `PlayerId` (SRV-2).
 - T-SRV-7: Given a client that stops reading, then its outbound queue fills, the server disconnects it, and the engine is never blocked (SRV-7, ARC-8).
+- T-SRV-8: Given a private lobby, when a player sends `JoinLobby` with only its code, then they are seated; given any unknown or wrong code, then `InvalidJoinCode` (PRO-20, SRV-14).
+- T-SRV-9: Given a full engine inbox, then the command is answered `ServerBusy` and is not dropped silently (SRV-12).
 - T-STO-1: Given a finished match and a storage backend that fails, then the match still completes normally and the result is retried (STO-6).
 - T-STO-2: Given a finished match with replay recording off, then no replay log is stored (STO-3).
 - T-OBS-1: Given a running match, then every log event and span carries `match_id` and `lobby_id` (OBS-1).
@@ -789,6 +814,8 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-MTH-1: Given `rounds = 5` with 2 skipped rounds, then the `MatchReport` contains exactly 5 `RoundRecord`s with indices 0..4 (MTH-1).
 - T-MTH-2: The worked example in section 16 reproduces its totals and final ranking exactly, using scripted games (MTH-2, MTH-3).
 - T-MTH-3: Given a match where several games start and one round is skipped, then the first mover alternates between the two players for each game that started, the first game's first mover equals the opening bit, and the skipped round does not change the alternation (RNG-11, RND-11).
+- T-MTH-4: Given a 3-round match where B is absent at the starts of rounds 1 and 2 after A won round 0, then A wins rounds 1 and 2 by forfeit and the totals are A 36, B 0; given both players absent at a round start, then `Skipped(NotEnoughPlayers)` (RND-14).
+- T-MTH-5: Given a round ends, then the next presence check happens exactly `ROUND_BREAK` later (paused time), and a player who reconnects during the break is a participant in the next round (RND-15).
 - T-ARC-1: Given a subscriber that never reads and a full event channel, then the actor stops without blocking, the phase becomes `Cancelled`, and the server closes the lobby's connections and counts the overload (ARC-10, ARC-8).
 - T-ARC-2: Given a full match, then every pick, skip, removal and point in the `MatchReport` can be rebuilt from the emitted `EngineEvent`s (ARC-3).
 - T-ARC-3: Given a transition that `next_phase` does not allow, then the engine returns a typed error and does not panic (ARC-5).
@@ -818,7 +845,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 | DEC-18 | Config bounds: rounds 1..=100, time limit 1..=3600 s, K 1..=10. | Default | Any other bounds. |
 | DEC-19 | Removed players stay in the final ranking below every player still in the match; when a match ends early the remaining player wins. | Confirmed | Rank by totals only. |
 | DEC-20 | ChaCha8 with one stream per round and hand-written rejection sampling. | Default | Single shared stream across rounds. |
-| DEC-21 | The tick-based, synchronous `Game` trait from the implementation spec replaces my earlier async `play`. Changes made to it: `initialize` and `tick` return `Result`; `tick` returns `Vec<GameEvent>`; added `scoring_mode`; `GameInput`, `GameEvent`, `GameResult` defined; `result()` semantics defined. | Adapted from your implementation spec | Async `play` with a cancellation token. |
+| DEC-21 | The tick-based, synchronous `Game` trait from the implementation spec replaces the earlier async `play` design. Changes made to it: `initialize` and `tick` return `Result`; `tick` returns `Vec<GameEvent>`; added `scoring_mode`; `GameInput`, `GameEvent`, `GameResult` defined; `result()` semantics defined. | Adapted from the implementation spec | Async `play` with a cancellation token. |
 | DEC-22 | A new `superminigames-protocol` crate holds wire types, so the server does not depend on the UI-facing client crate. | Default | Keep protocol types inside `client`. |
 | DEC-23 | `core` contains types, the `Game` trait, thin scoring adapters over `logic` and the shared RNG helpers, and no game rules (the implementation spec said both "core has game rules" and "game rules live in game crates"). `core` may depend on `rand_core` and `rand_chacha`. | Default | Put RNG helpers in a separate tiny crate. |
 | DEC-24 | Ids are `Uuid` newtypes (`PlayerId`, `LobbyId`, `MatchId`); `GameId` is a string newtype so ordering is human-readable. The server generates ids. | Default | Integer ids. |
@@ -830,19 +857,19 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 | DEC-30 | The `rand` crate is allowed only in the server (join codes). Everything deterministic uses `rand_core` and `rand_chacha`. | Default | Allow `rand` everywhere with a fixed algorithm. |
 | DEC-31 | Not decided by this spec: database engine and schema, UI frameworks for web/desktop/mobile, metrics exposition format, OAuth or guest login, the email provider, multi-region deployment. | Open | Decide and add to the spec. |
 | DEC-32 | Verification policy adopted: editor hooks by default; Verus, fuzzing and Criterion only by trigger. Verus is limited to a new pure crate `superminigames-logic`, because `cargo verus` verifies crates that opt in and supports only a subset of Rust. Async, tokio, serde and `dyn Game` code is covered by tests and fuzzing, not Verus. | Default | Verify more crates, or split `logic` into several crates. |
-| DEC-33 | Your policy says to fix the proof or the spec when a proof is impossible. Limited here: the AI may propose a formal-spec change, but a human approves it, and `assume`, `admit`, `external_body` and `external` are banned in `logic` without an approval marker. | Default | Let the AI change formal specs freely. |
+| DEC-33 | The verification policy says to fix the proof or the spec when a proof is impossible. Limited here: the AI may propose a formal-spec change, but a human approves it, and `assume`, `admit`, `external_body` and `external` are banned in `logic` without an approval marker. | Default | Let the AI change formal specs freely. |
 | DEC-34 | Fuzz targets are a fixed list (VER-21), always time-boxed: 60 s per affected target per change, 10 min per target in nightly CI. | Default | Different budgets. |
-| DEC-35 | "Feature-complete" for Criterion means all section 17 tests are implemented and passing. | Default | Another milestone. |
+| DEC-35 | "Feature-complete" for Criterion means every `T-*` test is implemented and passing. | Default | Another milestone. |
 | DEC-36 | `#![forbid(unsafe_code)]` in every crate; Miri is not used. | Default | Allow unsafe in named modules and add Miri. |
 | DEC-37 | `proptest` property tests are recommended inside the normal `cargo test` hook for scoring, ranking and presence invariants. | Default | Skip property tests. |
-| DEC-38 | Ties split the points: a tied group gets the average of the points of the places it occupies (a draw in a 2-player round is 6 each at scale 12). You decided this for draws; I applied it to all ties, replacing the earlier rule where tied players each got the full points of the shared place. | Confirmed for draws, Default for other ties | Draw-only splitting, with other ties at full place points. |
+| DEC-38 | Ties split the points: a tied group gets the average of the points of the places it occupies (a draw in a 2-player round is 6 each at scale 12). Decided for draws and applied to all ties, replacing the earlier rule where tied players each got the full points of the shared place. | Confirmed for draws, Default for other ties | Draw-only splitting, with other ties at full place points. |
 | DEC-39 | Matches are 2 players only for now (`MAX_PLAYERS = 2`). Scoring functions and tests stay defined for 2 to 4. | Confirmed | Pair players each round, or round-robin, once 3-4 player games exist. |
 | DEC-40 | Time model is per game (`PlayerClocks` or `RoundDeadlineOnly`) and the round deadline is always a hard cap. The `Game` trait gains `time_model`, `next_wakeup_ms`, `at_ms`, `time_limit_ms` and the `TimeAdvanced` input. | Confirmed (model); Default (API) | Engine-owned clocks. |
 | DEC-41 | Game payloads are opaque binary (`Vec<u8>`) in each game's own compact encoding. The wire format is MessagePack; JSON only behind a debug feature. | Default | JSON everywhere. |
 | DEC-42 | Lag compensation: server-measured RTT (EWMA, ping every 1 s during a round), credit capped at 1000 ms per move and 10 s per round per player; flag-fall grace equals the per-move cap. | Default | Other caps, or no compensation. |
 | DEC-43 | Premoves are a client-side queue; there is no premove protocol message. | Default | Server-side premove queue. |
 | DEC-44 | Capacity target: 50,000 concurrent matches on one 8-core, 16 GiB instance, at most 100 KiB per match, server processing p99 at most 1 ms. | Default | Other targets. |
-| DEC-45 | Accounts use username and password with Argon2id hashing, hashed random session tokens, and TLS 1.3. No OAuth or guest login in v1. | Default (from your direction to protect passwords with a real-world method) | Add OAuth or guests. |
+| DEC-45 | Accounts use username and password with Argon2id hashing, hashed random session tokens, and TLS 1.3. No OAuth or guest login in v1. | Default (requested: protect passwords with a real-world method) | Add OAuth or guests. |
 | DEC-46 | The five initial games use the rule sets in section 22: draw conditions per game (DEC-48), no clock increment, the first mover alternates (DEC-58), leaving ends the game as a loss, hard-cap handling per game. | Default | Other variants and rules. |
 | DEC-47 | v1 simplifications: xiangqi chase rules and shogi impasse declaration are not implemented. | Default | Implement them. |
 | DEC-48 | Draw, repetition, move-limit and hard-cap rules belong to each game, in its own section and crate. No rules function is shared across games, and the match consumes only the game's result. Draw by agreement is allowed in all five games. | Confirmed (your answers) | Share rules helpers across games. |
@@ -864,6 +891,16 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 | DEC-64 | Reconnect grace: 30 s after a mid-round disconnect; the game and clocks keep running; the player may return and continue; after the grace they are out of that round. The grace starts when the server reports the disconnect, so a silent drop can take up to 45 s in total (15 s detection plus 30 s). | Confirmed (30 s, clock keeps running) | Other grace length, or pause the clocks. |
 | DEC-65 | Accounts require an email and stay pending until the confirmation link is used. Registration and reset give generic responses, so emails cannot be enumerated; usernames are public. Reset goes only to active accounts. | Confirmed | Auto-login after confirming; verification optional. |
 | DEC-66 | Signed-in players can change their password (current password required, other sessions signed out). Confirming an email does not sign the player in. | Confirmed | Reset by email only. |
+| DEC-67 | For `PlayerClocks` games the hard cap is `time_limit + CLOCK_SLACK_MS` (21 s), so lag credit cannot make the cap fire before the last flag. | Default | Smaller per-player clocks. |
+| DEC-68 | Native clients use bearer session tokens returned only when the login request carries `X-SMG-Client: native`; the web app is served from the same host as the API. | Default | Cookie-less browser auth. |
+| DEC-69 | Registration does the same work whether or not the email exists, so timing cannot enumerate emails. | Default | Respond first, work in the background. |
+| DEC-70 | Private lobbies are joined by code alone (`LobbyRef`); new wire messages `InputRejected` and `LobbyClosed`; the wire `LobbySnapshot` never carries the seed or a join code. | Default | Other message shapes. |
+| DEC-71 | `next_phase` has an overload trigger (any non-terminal phase to `Cancelled`) and an idle-timeout trigger. | Default | Overload ends the match as `MatchFinished`. |
+| DEC-72 | `traceability.py --code --check` verifies that every spec test appears in the code, enforced at release (T8.7). | Default | Spec-level traceability only. |
+| DEC-73 | When the opponent is absent at a round start, the present player wins that round by forfeit (12 points) instead of the round being skipped, so leaving while ahead no longer locks a win. | Confirmed | Skipped rounds with faster removal. |
+| DEC-74 | `Leave` during a match forfeits the match: removed at once, the opponent wins. | Confirmed | Treat as a disconnect with grace, or resign the current game only. |
+| DEC-75 | A `ROUND_BREAK` of 5 s separates rounds, so players see results and can reconnect before the presence check. | Default | Other length, or no break. |
+| DEC-76 | Move-input size budget is 48 bytes: with named-map MessagePack the envelope costs 29 bytes (a 4-byte chess move is 33 bytes, an 11-byte checkers chain 40). The earlier 32-byte figure was an unmeasured guess. | Default (measured) | Compact array encoding for hot messages. |
 
 ## 19. Verification and change policy
 
@@ -920,11 +957,11 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 | `round_points(keys)` | SCR-4, SCR-6, SCR-11 | The points sum to exactly `6 * n`; equal keys get equal points; a strictly smaller key never gets fewer points. |
 | `rank_players(removed, totals)` | FIN-1 | A Removed player never gets a better rank than a player who was not Removed; within a group, equal totals get equal ranks and a higher total never gets a worse rank; each rank equals 1 plus the number of players that sort strictly before it. |
 | `next_streak(streak, present, k)` | PRS-2, PRS-3 | Present resets the streak to 0; absent adds 1 without overflow; the player is removed exactly when the new streak is >= k. |
-| `next_phase(phase, trigger)` | 12.1, ARC-5 | `Cancelled` and `MatchFinished` are absorbing; `Cancelled` is reachable only from `Lobby`; `InRound` is reachable only from `Starting`; every transition returned appears in the table of section 12.1. |
+| `next_phase(phase, trigger)` | 12.1, ARC-5 | `Cancelled` and `MatchFinished` are absorbing; `Cancelled` is reachable only from `Lobby` (cancel, host leaves, idle timeout) or from a non-terminal phase by overload; `InRound` is reachable only from `Starting`; every transition returned appears in the table of section 12.1. |
 | `fill_missing_outcome(has_result, left)` | RND-9, PRS-6, TMR-4 | A present result is kept; a missing result with `left` gives `LeftRound`; a missing result without `left` gives `TimerExpired`. |
 | `add_points(total, points)` | SCR-10 | With points <= 12 and at most 100 rounds, `total <= 12 * rounds_done` holds before and after, so no overflow can occur. |
 
-- VER-15: Not provable by Verus, so covered by tests: selection uniformity (T-RNG-2), golden RNG values (T-RNG-1, T-RNG-6), the async timer loop (T-TMR-1 to T-TMR-4, run with paused time), the actor and serde code, and the rules of individual games.
+- VER-15: Not provable by Verus, so covered by tests: selection uniformity (T-RNG-2), golden RNG values (T-RNG-1, T-RNG-6), the async timer loop (T-TMR-1 to T-TMR-9, run with paused time), the actor and serde code, and the rules of individual games.
 - VER-16: Decision logic inside async code MUST be extracted into pure functions in `logic` so it can be verified. The timer loop calls `fill_missing_outcome` rather than inlining the rule.
 - VER-17: **Proof failure policy.** A failing proof is blocking and MUST be resolved before merge. The AI MUST first inspect the failure and decide:
   1. If the implementation is wrong, fix the code.
@@ -954,7 +991,7 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 
 ### 19.5 Benchmarks (Criterion)
 
-- VER-30: Benchmarks are non-blocking and reserved for late-stage work. Run them only after the project is feature-complete, or when a late-stage performance concern appears. "Feature-complete" means all tests in section 17 are implemented and passing (Default).
+- VER-30: Benchmarks are non-blocking and reserved for late-stage work. Run them only after the project is feature-complete, or when a late-stage performance concern appears. "Feature-complete" means every `T-*` test is implemented and passing (Default).
 - VER-31: Benchmark only performance-sensitive code: score aggregation (`places_from_keys`, `points_for_place`, `rank_players`); selection (pool building, `uniform_index`); round simulation with a scripted game; protocol encode and decode; the engine tick loop; server tick and latency-sensitive paths.
 - VER-32: Run `cargo bench` in the owning crate and compare with a stored baseline. A regression is reported in the change summary and never blocks a merge.
 - VER-33: Never run benchmarks for routine edits.
@@ -985,7 +1022,7 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 | CI-8 | `spec/traceability.py --check` fails on an uncovered MUST requirement or a stale `spec/TRACEABILITY.md` | VER-40, VER-41, VER-42, VER-43 |
 
 - VER-42: Review-only requirements (checked in code review, not by a test or CI): LAT-3, LAT-9, PERF-4, SCR-2, TMR-7, VER-3, VER-16, VER-23, WSP-8.
-- VER-43: `spec/TRACEABILITY.md` is generated from this spec by `spec/traceability.py` and committed. It lists every MUST requirement with the tests, CI check or review entry that verify it. It is never edited by hand.
+- VER-43: `spec/TRACEABILITY.md` is generated from this spec by `spec/traceability.py` and committed. It lists every MUST requirement with the tests, CI check or review entry that verify it. It is never edited by hand. `spec/traceability.py --code --check` also checks that every `T-*` test appears in the code (a test name starting `t_<area>_<n>` or a `// TEST: T-XXX-N` comment); it is enforced at release (task T8.7).
 
 ## 20. Latency and performance
 
@@ -999,7 +1036,7 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
   - The server validates a premove exactly like any move. A premove that has become illegal, or that arrives out of turn, is rejected with `InputRejected` and costs no clock time (GAM-13).
   - The client MUST clear its premove queue when any input is rejected and when the game ends.
   - The client MAY show moves optimistically; the server stays authoritative.
-- LAT-5: Message size budgets (Default): a move input is at most 40 bytes and a typical move event at most 64 bytes, including the envelope (PRO-1).
+- LAT-5: Message size budgets (Default): the envelope adds at most 29 bytes to the action payload, so a move input is at most 48 bytes (covering the longest checkers jump chain), and a typical move event is at most 64 bytes, including the envelope (PRO-1).
 - LAT-6: The server measures each participant's round-trip time with WebSocket ping control frames that the server sends every 1 second while a round is in progress (and at the 5-second heartbeat otherwise); browsers and native clients answer them automatically. The server keeps an exponentially weighted moving average per connection. RTT is measured only by the server. The application-level `Ping`/`Pong` messages exist only for a client's own latency display and are never used for lag credit. Client-reported latency or timestamps MUST NOT be trusted.
 - LAT-7: For each `Input`, the server computes `lag_credit_ms = min(rtt_ewma_ms, LAG_CAP_MS)` and passes it in `Command::Input`. The engine enforces the per-round total cap (TMR-11). Games that keep per-player clocks charge `max(0, elapsed_ms - lag_credit_ms)` to the mover (CLK-2).
 - LAT-8: Clocks are server-authoritative. The clock of the player to move starts at the `at_ms` of the tick that applied the opponent's previous move. Clients display clock values from server events and only count down locally between events.
@@ -1042,10 +1079,10 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 - SEC-1: **Transport.** All client-server traffic MUST use TLS 1.3. There is no plaintext listener except an HTTPS redirect. Web responses send HSTS.
 - SEC-2: **Password storage.** Passwords MUST be hashed, never encrypted or stored reversibly. Use Argon2id with a unique random salt of at least 16 bytes per password, stored in PHC string format so parameters can be raised later. Parameters MUST be at or above the current OWASP Password Storage Cheat Sheet minimums and tuned on production hardware (Default starting point: 19 MiB memory, 2 iterations, 1 lane). On a successful login the server MUST rehash if the stored parameters are outdated. A server-side pepper held outside the database (secrets manager or KMS) is RECOMMENDED.
 - SEC-3: **Hash isolation.** Hashing MUST run on a dedicated bounded blocking pool (Default 8 concurrent hashes). If the queue is full the request fails with `ServerBusy`. Logging in with an unknown username MUST perform an equivalent dummy hash so timing does not reveal which usernames exist.
-- SEC-4: **Password policy.** Default: minimum 10 characters, maximum at least 64, any Unicode (normalized to NFKC), no composition rules, no forced rotation, and known-breached passwords are rejected (checked against a local list or a k-anonymity service).
+- SEC-4: **Password policy.** Default: minimum 10 characters, maximum 128, any Unicode (normalized to NFKC), no composition rules, no forced rotation, and known-breached passwords are rejected (checked against a local list or a k-anonymity service).
 - SEC-5: **Login throttling.** Failed logins are rate-limited per account and per IP with exponential backoff. Error messages are generic ("invalid credentials"). Account lockout MUST NOT let an attacker lock out other users for long; use backoff, not permanent lock.
-- SEC-6: **Sessions.** Tokens are 256 random bits from the OS CSPRNG. Only a SHA-256 hash of the token is stored server-side. Tokens expire (Default: 30 days absolute), are rotated on login, and are revocable (including "log out everywhere"). Cookies use `HttpOnly; Secure; SameSite=Strict`. Tokens never appear in URLs or logs.
-- SEC-7: **WebSocket authentication.** Browsers authenticate the upgrade request with the session cookie. Native clients send `Authorization: Bearer <ticket>` with a short-lived single-use ticket. Tickets MUST NOT be sent in URLs or query strings. The `Origin` header MUST be checked against an allow list. Unauthenticated sockets are rejected.
+- SEC-6: **Sessions.** Tokens are 256 random bits from the OS CSPRNG. Only a SHA-256 hash of the token is stored server-side. Tokens expire (Default: 30 days absolute), are rotated on login, and are revocable (including "log out everywhere"). Browsers receive the token only in the cookie (`HttpOnly; Secure; SameSite=Strict`). Native clients (desktop and mobile wrappers) cannot use that cookie across origins: a login request that carries the header `X-SMG-Client: native` also returns the token in the response body; the client keeps it in the OS keychain and sends it as `Authorization: Bearer <token>`. A token MUST NOT be returned in a body for a request without that header. Tokens never appear in URLs or logs. The same-origin `Origin` check on state-changing HTTP requests applies only to cookie-authenticated requests.
+- SEC-7: **WebSocket authentication.** Browsers authenticate the upgrade request with the session cookie. Native clients first request a short-lived single-use ticket with their bearer session token, then send `Authorization: Bearer <ticket>` on the upgrade. Tickets MUST NOT be sent in URLs or query strings. The `Origin` header MUST be checked against an allow list for cookie-authenticated upgrades. Unauthenticated sockets are rejected.
 - SEC-8: **Authority.** The server is authoritative for all game state, clocks and scores (PRO-5). Clients never supply time. Lag credit comes only from server-measured RTT (LAT-6). Inputs from non-participants are rejected.
 - SEC-9: **Abuse limits.** Enforce `LAG_CAP_MS` and `LAG_TOTAL_CAP_MS` (TMR-11); a per-connection input rate limit (Default 20 inputs per second); per-account limits on lobby creation and open lobbies; and limits on connections per IP and per account.
 - SEC-10: **Input validation.** All untrusted input is validated at the server boundary (size, schema) with bounded parsing, and is covered by the fuzz targets in VER-21.
@@ -1061,6 +1098,7 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 - SEC-20: **Password reset.** `POST /password/forgot { email }` MUST return the same response whether or not the address belongs to an active account, and MUST send mail asynchronously so timing does not reveal it. A reset token is 256 random bits from the OS CSPRNG, stored only as SHA-256, valid 30 minutes and single use; a new request invalidates older tokens. `POST /password/reset { token, new_password }` MUST apply the password policy (SEC-4), store a new Argon2id hash, revoke all sessions of the account, and send a "your password was changed" notice.
 - SEC-21: **Mail limits.** Registration, resend and reset requests MUST be rate-limited per email address and per IP (Default: 3 per hour per address, 10 per hour per IP). Email addresses are never written to logs in full (truncate or hash) and are deleted with the account (SEC-14).
 - SEC-22: **Change password.** `POST /password/change { current_password, new_password }` (signed in) MUST verify the current password on the hash pool (SEC-3), apply the password policy (SEC-4), store a new Argon2id hash, revoke every other session of the account (the current one stays), and send a "your password was changed" notice. It is throttled like login (SEC-5).
+- SEC-23: **Equal work.** `POST /register` MUST do the same work whether or not the email is already registered (hash the password in both cases, or send the response before either path does its work), so timing does not reveal registered emails.
 
 ### 21.3 Checks
 
@@ -1077,9 +1115,10 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 - T-SEC-11: Given `forgot` for an active account's address and for an unknown address, then both return the same status and body, and mail is sent only for the active account (SEC-20).
 - T-SEC-12: Given a reset token, then it works once, expires after 30 minutes (paused time), is stored only as a hash, a newer request invalidates the older token, and a successful reset revokes all sessions and sends the change notice (SEC-20).
 - T-SEC-13: Given more than 3 reset requests in an hour for one address, or more than 10 from one IP, then `RateLimited` (SEC-21).
-- T-SEC-14: Given `register` with a free username for a new email and for an already registered email, then both return the same `202` body; the new email gets a confirmation mail and a pending account, the registered email gets an "already registered" notice and nothing is created; a taken username gives `username_taken` (SEC-19).
+- T-SEC-14: Given `register` with a free username for a new email and for an already registered email, then both return the same `202` body; the new email gets a confirmation mail and a pending account, the registered email gets an "already registered" notice and nothing is created; a taken username gives `username_taken` (SEC-19, SEC-23).
 - T-SEC-15: Given a pending account, then login with the correct password gives `email_not_verified` and with a wrong password `invalid_credentials`; the confirmation token works once within 24 hours and does not create a session; `resend` re-sends only for a pending account; a pending account is deleted after 24 hours (SEC-19).
 - T-SEC-16: Given change password with a wrong current password, then `invalid_credentials`; with the correct one, then a policy-compliant new hash is stored, every other session is revoked, the current session stays, and the notice is sent (SEC-22).
+- T-SEC-17: Given a login with `X-SMG-Client: native`, then the token is also returned in the body and works as `Authorization: Bearer`; given a login without that header, then no token appears in any body (SEC-6).
 
 ## 22. Initial mini-games
 
@@ -1104,7 +1143,7 @@ The rules in this section are the Default rule set for v1. Each game lives in it
 
 Default clock rule for the initial games. Each game implements it inside its own crate (WSP-9), and a game MAY use different clock rules.
 
-- CLK-1: Each player starts with `time_limit_ms / 2` of clock time and there is no increment (Default). The two clocks together never exceed the round deadline.
+- CLK-1: Each player starts with `time_limit_ms / 2` of clock time and there is no increment (Default). The two clocks together equal `time_limit_ms`, and the engine's hard cap is `time_limit_ms + CLOCK_SLACK_MS` (TMR-1), so a flag always happens before the cap.
 - CLK-2: The clock of the player to move starts at the `at_ms` of the tick that applied the opponent's previous move (`turn_start_ms`); for the first mover it starts at `at_ms = 0`. When a move arrives at `at_ms` with `lag_credit_ms`, the mover is charged `max(0, at_ms - turn_start_ms - lag_credit_ms)`, never a negative amount. If the charge exceeds their remaining time, they lose on time and the move is not applied.
 - CLK-3: `next_wakeup_ms` returns `turn_start_ms + remaining_ms + CLOCK_GRACE_MS` for the player to move, where `CLOCK_GRACE_MS = LAG_CAP_MS` (Default). When the engine ticks `TimeAdvanced` at or after that time, the player to move loses on time. The grace lets a legitimate move still in flight arrive and be charged correctly before the flag falls.
 - CLK-4: Chess exception: if the player who ran out of time could never be checkmated (the opponent has insufficient mating material), the game is a draw instead.
@@ -1189,11 +1228,12 @@ Decision: a three-entry home screen and a board-first match screen. Players spen
 - UIX-3: The lobby room SHOULD show both seats with ready state, a Ready button and Leave; the host also sees settings (disabled while anyone is Ready, LOB-6) and Start.
 - UIX-4: The match screen SHOULD fill the screen with the board, both clocks beside it (server values, counted down locally), a thin strip with "Round n of N" and running totals, Resign and Offer draw in a menu, and a connection indicator (RTT from `Ping`).
 - UIX-5: Premove MUST work as follows: when it is not the player's turn, a move can be queued; it is highlighted; one gesture cancels it; it is sent immediately when the opponent's move arrives (LAT-4); and it is cleared when rejected.
-- UIX-6: Round and match results SHOULD appear as a short overlay with places and points, then auto-continue with a visible countdown; the final screen shows ranks and "Back to home".
+- UIX-6: Round and match results SHOULD appear as a short overlay with places and points, then auto-continue with a visible countdown (`ROUND_BREAK`); the final screen shows ranks and "Back to home".
 - UIX-7: On reconnect the client SHOULD show a banner and use `Resync` (PRO-14). While the opponent is `Away` mid-round it SHOULD show a countdown of the reconnect grace (`RECONNECT_GRACE_SECS`, exported by `protocol`). If the player is not in the current round it SHOULD say "You will rejoin next round".
 - UIX-8: Layout SHOULD be portrait-first on phones and the same layout scaled on desktop; touch targets at least 44 px; highlights not relying on colour alone; playable by keyboard; a reduced-motion setting.
 - UIX-9: The web client MUST NOT keep a second copy of the game rules. It uses the same game crates compiled to WASM for legal-move hints and premove checks, and the server stays authoritative (game crates have no tokio, WSP-9).
 - UIX-10: Auth screens SHOULD be Login, Register (then "check your email"), Confirm email, Forgot password, Reset password and Change password (in settings). The home screen is reachable only when signed in.
+- UIX-11: Leaving a match SHOULD ask for confirmation and say that the match is forfeited (LOB-17).
 
 ### 23.3 Checks
 

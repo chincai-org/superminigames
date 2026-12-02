@@ -103,7 +103,7 @@ fn t_gam_5_a_player_clocks_fake_game_reports_every_player() {
 }
 
 #[test]
-fn t_gam_7_an_eliminated_player_keeps_a_placement() {
+fn t_gam_6_an_eliminated_player_keeps_a_placement() {
     // REQ: GAM-7, PRS-11
     // A three-player game where seat 1 is eliminated by the rules while play
     // continues: the game reports a placement for that seat, never NoResult.
@@ -123,18 +123,18 @@ fn t_gam_7_an_eliminated_player_keeps_a_placement() {
         let eliminated = outcomes
             .iter()
             .find(|(player, _)| *player == players[1])
-            .expect("T-GAM-7: the eliminated player must keep an outcome");
+            .expect("T-GAM-6: the eliminated player must keep an outcome");
         assert_eq!(eliminated.1, PlayerOutcome::Placed(3));
         assert!(
             !matches!(eliminated.1, PlayerOutcome::NoResult(_)),
-            "T-GAM-7: in-game elimination must not be a NoResult"
+            "T-GAM-6: in-game elimination must not be a NoResult"
         );
-        assert!(!game.is_finished(), "T-GAM-7: play must continue");
+        assert!(!game.is_finished(), "T-GAM-6: play must continue");
     }
 }
 
 #[test]
-fn t_gam_7_a_round_deadline_game_scores_every_participant() {
+fn a_round_deadline_game_scores_every_participant() {
     // REQ: GAM-7
     // A `RoundDeadlineOnly` game that scores as much as possible: nobody is
     // disqualified at the deadline.
@@ -159,7 +159,7 @@ fn t_gam_7_a_round_deadline_game_scores_every_participant() {
 }
 
 #[test]
-fn t_gam_2_a_player_clocks_game_asks_for_its_next_wakeup() {
+fn a_player_clocks_game_asks_for_its_next_wakeup() {
     // REQ: GAM-12
     let players = players();
     let mut game = FakeGame::new(FakeGameConfig {
@@ -174,7 +174,7 @@ fn t_gam_2_a_player_clocks_game_asks_for_its_next_wakeup() {
 }
 
 #[test]
-fn t_gam_6_player_left_is_not_a_broadcast() {
+fn a_player_left_tick_is_not_a_broadcast() {
     // REQ: GAM-6, GAM-9
     let players = players();
     let mut game = finishing();
@@ -191,7 +191,7 @@ fn t_gam_6_player_left_is_not_a_broadcast() {
 }
 
 #[test]
-fn t_gam_4_an_unsupported_player_count_is_init_failed() {
+fn an_unsupported_player_count_is_init_failed_for_the_fake_game() {
     // REQ: GAM-5
     let config = FakeGameConfig {
         supported_players: vec![3],
@@ -207,7 +207,7 @@ fn t_gam_4_an_unsupported_player_count_is_init_failed() {
 }
 
 #[test]
-fn t_gam_2_the_fake_game_is_identified_by_a_game_id() {
+fn the_fake_game_is_identified_by_a_game_id() {
     // REQ: GAM-5
     let game = FakeGame::new(FakeGameConfig::default());
     assert_eq!(game.id(), GameId("fake".to_string()));
@@ -216,7 +216,7 @@ fn t_gam_2_the_fake_game_is_identified_by_a_game_id() {
 }
 
 #[test]
-fn t_gam_9_a_left_player_is_ranked_by_the_fake_game() {
+fn a_left_player_is_ranked_by_the_fake_game() {
     // REQ: GAM-9, PRS-11
     let players = players();
     let mut game = FakeGame::new(FakeGameConfig {
