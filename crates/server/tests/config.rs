@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use superminigames_server::config::{
     Config, DEFAULT_ARGON2_M_KIB, DEFAULT_ARGON2_P, DEFAULT_ARGON2_T, DEFAULT_BIND_ADDR,
-    DEFAULT_HASH_POOL_SIZE, DEFAULT_LOG, DEFAULT_MAX_LIVE_MATCHES, DEFAULT_METRICS_ADDR,
+    DEFAULT_HASH_POOL_SIZE, DEFAULT_LOG, DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT,
+    DEFAULT_MAX_CONNECTIONS_PER_IP, DEFAULT_MAX_LIVE_MATCHES, DEFAULT_METRICS_ADDR,
     MIN_ARGON2_M_KIB, MIN_ARGON2_P, MIN_ARGON2_T,
 };
 use superminigames_server::error::ConfigError;
@@ -222,4 +223,58 @@ fn t3_3_a_weakened_hash_parameter_is_rejected() {
     assert_eq!(config.argon2_m_kib, MIN_ARGON2_M_KIB);
     assert_eq!(config.argon2_t, MIN_ARGON2_T);
     assert_eq!(config.argon2_p, MIN_ARGON2_P);
+}
+
+/// SEC-9 caps a connection count above zero, so a misconfigured environment
+/// cannot silently refuse every `/ws` upgrade.
+// TEST: none
+// REQ: SEC-9
+#[test]
+fn t3_5_a_zero_connection_cap_is_rejected() {
+    let mut entries = base_env();
+    set(&mut entries, "SMG_MAX_CONNECTIONS_PER_IP", "0");
+    assert_eq!(
+        parse(&entries),
+        Err(ConfigError::NotPositive {
+            name: "SMG_MAX_CONNECTIONS_PER_IP",
+            value: 0,
+        })
+    );
+
+    let mut entries = base_env();
+    set(&mut entries, "SMG_MAX_CONNECTIONS_PER_ACCOUNT", "0");
+    assert_eq!(
+        parse(&entries),
+        Err(ConfigError::NotPositive {
+            name: "SMG_MAX_CONNECTIONS_PER_ACCOUNT",
+            value: 0,
+        })
+    );
+
+    // A cap of one is the tightest legal setting, not an error.
+    let mut entries = base_env();
+    set(&mut entries, "SMG_MAX_CONNECTIONS_PER_IP", "1");
+    set(&mut entries, "SMG_MAX_CONNECTIONS_PER_ACCOUNT", "1");
+    let config = parse(&entries).expect("a cap of one is legal");
+    assert_eq!(config.max_connections_per_ip, 1);
+    assert_eq!(config.max_connections_per_account, 1);
+}
+
+/// The SEC-9 caps have documented defaults, so an environment that says
+/// nothing gets the server's own limits rather than an unlimited server.
+// TEST: none
+// REQ: SEC-9
+#[test]
+fn t3_5_the_connection_caps_default() {
+    let config = parse(&base_env()).expect("a complete environment must parse");
+    assert_eq!(
+        config.max_connections_per_ip,
+        DEFAULT_MAX_CONNECTIONS_PER_IP
+    );
+    assert_eq!(
+        config.max_connections_per_account,
+        DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT
+    );
+    assert_eq!(DEFAULT_MAX_CONNECTIONS_PER_IP, 64);
+    assert_eq!(DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT, 4);
 }

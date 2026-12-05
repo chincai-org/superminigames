@@ -13,6 +13,7 @@
 //!
 //! [`LobbyHost`]: crate::ws::host::LobbyHost
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -27,9 +28,9 @@ use superminigames_protocol::error_code::ErrorCode;
 use superminigames_protocol::server_msg::ServerMessage;
 
 use crate::http::AppState;
-use crate::limits::{INPUT, RateLimiter};
+use crate::limits::{INPUT, JoinLimiter, RateLimiter};
 use crate::ws::codec;
-use crate::ws::host::{Frame, SlowSignal};
+use crate::ws::host::{ConnectionId, Frame, SlowSignal};
 use crate::ws::rtt::{self, RttEwma};
 
 /// The write half of an upgraded socket.
@@ -77,18 +78,24 @@ impl End {
 ///
 /// `queue` and `slow` come from the [`Outbound`] the host registered for this
 /// player, so the host's fanout handle is the only writer on this side. The
-/// caller has already authenticated the session and resolved `player`.
+/// caller has already authenticated the session and resolved `player`; `peer` is
+/// the transport address, which SRV-4 needs for its per-IP join budget, and
+/// `connection` is the tag of that same [`Outbound`], which the detach below
+/// reports so the host releases this socket and not a sibling one (SEC-9).
 ///
 /// [`Outbound`]: crate::ws::host::Outbound
 pub async fn serve(
     state: AppState,
     player: PlayerId,
+    peer: SocketAddr,
+    connection: ConnectionId,
     mut queue: mpsc::Receiver<Frame>,
     slow: Arc<SlowSignal>,
     socket: WebSocket,
 ) {
     let (mut sink, mut stream) = socket.split();
     let mut limiter = RateLimiter::new(INPUT);
+    let mut joins = JoinLimiter::new(peer.ip());
     let mut rtt = RttEwma::new();
     let mut last_frame = Instant::now();
     let mut in_round = false;
@@ -170,7 +177,7 @@ pub async fn serve(
                                     break End::Slow;
                                 }
                             } else {
-                                match handle_frame(&state, player, &mut sink, &slow, &rtt, &frame).await {
+                                match handle_frame(&state, player, &mut joins, &mut sink, &slow, &rtt, &frame).await {
                                     Ok(()) => {}
                                     Err(end) => break end,
                                 }
@@ -222,8 +229,9 @@ pub async fn serve(
 
     // SRV-3: the engine is told the transport is gone exactly once, whichever of
     // the exits above fired. The host owns the engine handle, so it also owns the
-    // `Command::Connection { connected: false }`.
-    state.host.detach(player).await;
+    // `Command::Connection { connected: false }`. `connection` is what keeps this
+    // to *this* socket (SEC-9): another tab of the same account stays open.
+    state.host.detach(player, connection).await;
     state.metrics.disconnect();
     tracing::debug!(
         player = ?player,
@@ -264,11 +272,15 @@ async fn send_error(sink: &mut Sink, slow: &SlowSignal, code: ErrorCode, message
 async fn handle_frame(
     state: &AppState,
     player: PlayerId,
+    joins: &mut JoinLimiter,
     sink: &mut Sink,
     slow: &SlowSignal,
     rtt: &RttEwma,
     frame: &[u8],
 ) -> Result<(), End> {
+    // SRV-4: the budget is charged against the clock at the moment the frame is
+    // read, which is what the loop's own reading would be.
+    let now = Instant::now();
     let envelope = match codec::decode(frame) {
         Ok(envelope) => envelope,
         Err(error) => {
@@ -280,6 +292,25 @@ async fn handle_frame(
             return Err(if sent { End::Fatal } else { End::Slow });
         }
     };
+
+    // SRV-4: a join attempt is budgeted before it reaches the lobby layer, so an
+    // address that has spent its five failures a minute is answered here and the
+    // engine never sees the command. `allows` does not spend a token; only a
+    // rejection below does, because SRV-4 limits *failed* attempts.
+    let join_attempt = matches!(
+        &envelope.msg,
+        superminigames_protocol::ClientMessage::JoinLobby { .. }
+    );
+    if join_attempt && !joins.allows(&state.join_ips, now) {
+        let sent = send_error(
+            sink,
+            slow,
+            ErrorCode::RateLimited,
+            "too many failed join attempts",
+        )
+        .await;
+        return if sent { Ok(()) } else { Err(End::Slow) };
+    }
 
     // LAT-6: the application-level `Ping` exists only for the client's own
     // latency display, so it is answered here and never reaches the engine.
@@ -306,6 +337,12 @@ async fn handle_frame(
     {
         Ok(()) => Ok(()),
         Err(error) => {
+            // SRV-4: a rejected join is the one failure the budget counts. A
+            // full lobby or a wrong phase is not a guess at a code, so it is
+            // answered normally and costs nothing.
+            if join_attempt && error.code() == ErrorCode::InvalidJoinCode {
+                joins.record_failure(&state.join_ips, now);
+            }
             // SRV-12 and the PLAN 3.5 table: one command, one answer. A full inbox
             // arrives here as `ServerBusy`.
             let code = error.code();

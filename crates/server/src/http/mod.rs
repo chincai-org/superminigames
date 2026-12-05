@@ -29,12 +29,16 @@ use crate::config::Config;
 use crate::email::queue::{self, MailQueue};
 use crate::email::sender::{EmailSender, SmtpSender};
 use crate::error::ServerError;
-use crate::limits::{LOGIN_BACKOFF, MAIL_PER_ADDRESS, MAIL_PER_IP, RateLimiter};
+use crate::limits::{
+    ConnectionCap, FAILED_JOIN, LOGIN_BACKOFF, MAIL_PER_ADDRESS, MAIL_PER_IP, RateLimiter,
+};
+use crate::lobby::host::{EngineLobbyHost, GameSet, HostOptions, TracingMatchSink};
 use crate::metrics::Metrics;
 use crate::storage::PgStore;
 use crate::supervisor::Supervisor;
-use crate::ws::host::{LobbyHost, Unavailable};
+use crate::ws::host::LobbyHost;
 use crate::ws::upgrade;
+use superminigames_engine::actor::{EngineOptions, INBOX_CAPACITY};
 
 /// Shared state handed to every handler (PLAN 1.3).
 #[derive(Clone)]
@@ -63,6 +67,11 @@ pub struct AppState {
     pub mail_addresses: Arc<Mutex<RateLimiter>>,
     /// Mail limit keyed by caller IP (SEC-21).
     pub mail_ips: Arc<Mutex<RateLimiter>>,
+    /// Live connections per IP, capped per SEC-9.
+    pub connections: Arc<ConnectionCap>,
+    /// Failed join attempts per IP (SRV-4); one connection's own budget lives in
+    /// [`crate::ws::connection`] and consults this share.
+    pub join_ips: Arc<Mutex<RateLimiter>>,
     /// The lobby layer behind `/ws` (SRV-11, T3.4, T3.5).
     pub host: Arc<dyn LobbyHost>,
 }
@@ -100,9 +109,40 @@ pub fn build_state_with_email(
     store: PgStore,
     email: Arc<dyn EmailSender>,
 ) -> Result<AppState, ServerError> {
-    // SRV-11: before T3.5 there is no lobby layer, so a real server refuses every
-    // upgrade instead of pretending to serve game sockets.
-    build_state_with_host(config, store, email, Arc::new(Unavailable))
+    build_state_inner(config, store, email, None)
+}
+
+/// Build the lobby layer a live server runs (SRV-1, T3.5).
+///
+/// M4 and M5 add the game crates that register their factories here; until a
+/// game exists the set is empty and `StartMatch` is refused by the engine for
+/// want of an eligible game (LOB-12). That is the honest state of the build, not
+/// a placeholder: the host, the directory, the admission control and the event
+/// pump in front of it are the real ones.
+fn platform_host(
+    config: Arc<Config>,
+    store: PgStore,
+    supervisor: Arc<Supervisor>,
+) -> Arc<dyn LobbyHost> {
+    let options = HostOptions {
+        // REP-3: replays stay off until a later milestone persists them.
+        engine: EngineOptions {
+            record_replays: false,
+            inbox_capacity: INBOX_CAPACITY,
+        },
+        max_connections_per_account: config.max_connections_per_account,
+        debug_seed: None,
+        matchmaking_presets: crate::matchmaker::presets(),
+    };
+    let host = Arc::new(EngineLobbyHost::with_sink(
+        supervisor,
+        store,
+        GameSet::new(Vec::new()),
+        options,
+        Arc::new(TracingMatchSink),
+    ));
+    crate::matchmaker::spawn_maintenance(&host);
+    host
 }
 
 /// Build the state around an existing store, mail sender and lobby host (T3.4).
@@ -118,6 +158,16 @@ pub fn build_state_with_host(
     store: PgStore,
     email: Arc<dyn EmailSender>,
     host: Arc<dyn LobbyHost>,
+) -> Result<AppState, ServerError> {
+    build_state_inner(config, store, email, Some(host))
+}
+
+/// The one state builder; `host` is `None` for the layer a live server runs.
+fn build_state_inner(
+    config: Arc<Config>,
+    store: PgStore,
+    email: Arc<dyn EmailSender>,
+    host: Option<Arc<dyn LobbyHost>>,
 ) -> Result<AppState, ServerError> {
     let metrics = Arc::new(Metrics::new());
     let supervisor = Arc::new(Supervisor::new(
@@ -141,6 +191,10 @@ pub fn build_state_with_host(
         pepper,
     )?);
     let hashes = Arc::new(HashPool::new(hasher, config.hash_pool_size));
+    let host = match host {
+        Some(host) => host,
+        None => platform_host(Arc::clone(&config), store.clone(), Arc::clone(&supervisor)),
+    };
 
     Ok(AppState {
         config,
@@ -159,6 +213,8 @@ pub fn build_state_with_host(
         email,
         mail_addresses: Arc::new(Mutex::new(RateLimiter::new(MAIL_PER_ADDRESS))),
         mail_ips: Arc::new(Mutex::new(RateLimiter::new(MAIL_PER_IP))),
+        connections: Arc::new(ConnectionCap::new()),
+        join_ips: Arc::new(Mutex::new(RateLimiter::new(FAILED_JOIN))),
         host,
     })
 }

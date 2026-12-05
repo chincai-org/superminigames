@@ -15,7 +15,7 @@ use crate::outcome::PlayerOutcome;
 use uuid::Uuid;
 
 fn player(n: u128) -> PlayerId {
-    // REQ: T-GAM-4 — ids are supplied by the server, never generated (TYP-3).
+    // REQ: TYP-3 — ids are supplied by the server, never generated.
     PlayerId(Uuid::from_u128(n))
 }
 

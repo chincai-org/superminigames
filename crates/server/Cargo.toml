@@ -77,9 +77,13 @@ lettre = { version = "0.11", default-features = false, features = [
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "rt-multi-thread", "macros", "time", "net", "io-util"] }
-# Shared test tooling (scripts/check-deps.sh): JSON HTTP bodies and temp certs.
+# The lobby tests drive a real engine, which needs a game to run (T3.5).
+superminigames-core = { path = "../core", features = ["test-support"] }
+# Shared test tooling (scripts/check-deps.sh): JSON HTTP bodies.
 serde_json = "1"
-tempfile = "3"
 proptest = "1"
 # Server-only dev tooling: a real WebSocket client for the gateway tests.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# T3.7: the end-to-end tests drive two real bots over the public TLS listener.
+# Dev-only, and the bot crate never depends on the server, so no cycle exists.
+superminigames-botclient = { path = "../../tools/botclient" }

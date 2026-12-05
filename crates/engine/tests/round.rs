@@ -678,7 +678,7 @@ fn t_rng_4_retries_reuse_the_pick_and_the_game_seed() {
 
 #[tokio::test(start_paused = true)]
 async fn t_flr_4_a_fatal_initialize_is_not_retried() {
-    // REQ: FLR-4, RND-5, FLR-6, T-FLR-3
+    // REQ: FLR-4, RND-5, FLR-6
     FATAL_INIT_CALLS.store(0, Ordering::SeqCst);
     let registry = TestRegistry::from_factories(&[fatal_init_factory]);
     let participants = [player(1), player(2)];
@@ -1087,7 +1087,7 @@ async fn t_prs_5_non_participant_inputs_are_rejected() {
 
 #[tokio::test(start_paused = true)]
 async fn t_prs_6_disconnect_and_reconnect_emit_away_and_present() {
-    // REQ: PRS-6, PRS-11, T-PRS-11
+    // REQ: PRS-6, PRS-11
     let registry = TestRegistry::from_factories(&[endless_factory]);
     let participants = [player(1), player(2)];
     let round_start = Instant::now();
@@ -1143,7 +1143,7 @@ async fn t_prs_6_disconnect_and_reconnect_emit_away_and_present() {
 
 #[tokio::test(start_paused = true)]
 async fn t_prs_6_grace_expiry_ticks_playerleft_once_and_rejects_inputs() {
-    // REQ: PRS-6, PRS-7, T-PRS-1, T-PRS-8
+    // REQ: PRS-6, PRS-7
     let registry = TestRegistry::from_factories(&[endless_factory]);
     let participants = [player(1), player(2)];
     let round_start = Instant::now();
@@ -1299,7 +1299,7 @@ fn t_prs_8_a_round_start_still_updates_the_streak() {
 
 #[tokio::test(start_paused = true)]
 async fn t_rnd_13_a_disconnected_participant_is_seeded_at_zero() {
-    // REQ: RND-13, PRS-6, T-PRS-9
+    // REQ: RND-13, PRS-6
     let registry = TestRegistry::from_factories(&[endless_factory]);
     let participants = [player(1), player(2)];
     let round_start = Instant::now();
@@ -1345,7 +1345,7 @@ async fn t_rnd_13_a_disconnected_participant_is_seeded_at_zero() {
 
 #[tokio::test(start_paused = true)]
 async fn t_rnd_13_the_round_ends_when_every_grace_expires() {
-    // REQ: RND-13, PRS-6, T-PRS-10
+    // REQ: RND-13, PRS-6
     let registry = TestRegistry::from_factories(&[endless_factory]);
     let participants = [player(1), player(2)];
     let round_start = Instant::now();

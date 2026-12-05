@@ -405,23 +405,42 @@ async fn t_sec_13_mail_is_rate_limited_per_address_and_per_ip(pool: PgPool) {
     assert_eq!(blocked.error_code(), "rate_limited");
 }
 
-/// T-SEC-14: registration is generic except for a taken username.
+/// T-SEC-14: registration is generic except for a taken username, and it does
+/// the same work whether or not the address is already known.
 // TEST: T-SEC-14
-// REQ: SEC-19
+// REQ: SEC-19, SEC-23
 #[sqlx::test(migrations = "../../migrations")]
 async fn t_sec_14_registration_is_generic_except_for_a_taken_username(pool: PgPool) {
     let config = config_from_env();
     let server = TestServer::start_with_pool(&config, pool).await;
 
+    // SEC-23: the hash is spent before the lookup, so every registration pays
+    // exactly one Argon2 job. The pool's counter is the evidence; a wall-clock
+    // comparison would be flaky and a response-only assertion would not tell the
+    // equal-work half of the requirement apart from the generic-response half.
+    let completed = || server.state().hashes.completed();
+
+    let before_new = completed();
     let fresh = post_register(&server, "alice", "alice@example.test", PASSWORD).await;
     assert_eq!(fresh.status, 202, "body: {}", fresh.body_text());
+    assert_eq!(
+        completed() - before_new,
+        1,
+        "SEC-23: a free address spends one hash"
+    );
     let mail = support::wait_for_mail(&server, 1, Duration::from_secs(2)).await;
     assert_eq!(mail.len(), 1, "a new account gets one confirmation mail");
 
     // The same address with a different username is still a generic 202, so the
     // endpoint cannot be used to test whether an address is registered.
+    let before_pending = completed();
     let repeat = post_register(&server, "bob", "alice@example.test", PASSWORD).await;
     assert_eq!(repeat.status, 202, "body: {}", repeat.body_text());
+    assert_eq!(
+        completed() - before_pending,
+        1,
+        "SEC-23: an address awaiting confirmation spends the same one hash"
+    );
     assert_eq!(
         repeat.body_text(),
         fresh.body_text(),
@@ -429,9 +448,15 @@ async fn t_sec_14_registration_is_generic_except_for_a_taken_username(pool: PgPo
     );
 
     // A free address with a taken username is the one distinguishable outcome.
+    let before_taken = completed();
     let taken = post_register(&server, "alice", "bob@example.test", PASSWORD).await;
     assert_eq!(taken.status, 409, "body: {}", taken.body_text());
     assert_eq!(taken.error_code(), "username_taken");
+    assert_eq!(
+        completed() - before_taken,
+        1,
+        "SEC-23: the refusal is decided after the hash, so it pays it too"
+    );
 
     // SEC-19: an *active* address gets the "already registered" notice and
     // nothing is created — the answer is still the generic `202`, so the state
@@ -442,9 +467,15 @@ async fn t_sec_14_registration_is_generic_except_for_a_taken_username(pool: PgPo
     let token = token_from(pending.last().expect("a confirmation mail"));
     assert_eq!(post_verify(&server, &token).await.status, 204);
     let before = server.sent_mail().len();
+    let before_active = completed();
     let active = post_register(&server, "carol", "alice@example.test", PASSWORD).await;
     assert_eq!(active.status, 202, "body: {}", active.body_text());
     assert_eq!(active.body_text(), fresh.body_text());
+    assert_eq!(
+        completed() - before_active,
+        1,
+        "SEC-23: an address that already has an account spends the same one hash"
+    );
     let notice = support::wait_for_mail(&server, before + 1, Duration::from_secs(2)).await;
     assert!(
         notice

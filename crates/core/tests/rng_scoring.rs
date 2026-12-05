@@ -147,7 +147,7 @@ fn t_scr_3_tied_scores_share_a_place_and_group() {
 
 #[test]
 fn t_scr_5_missing_results_rank_below_every_outcome() {
-    // REQ: SCR-5, T-SCR-4
+    // REQ: SCR-5
     let outcomes = [
         PlayerOutcome::Placed(1),
         PlayerOutcome::Placed(2),

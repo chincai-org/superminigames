@@ -194,7 +194,7 @@ fn t_rep_2_replay_maps_game_panics_to_fatal() {
 
 #[tokio::test(start_paused = true)]
 async fn t_rep_1_replay_records_the_clamped_input_exactly() {
-    // REQ: REP-1, REP-2, TMR-11, T-TMR-7, T-REP-1
+    // REQ: REP-1, REP-2, TMR-11
     let registry = TestRegistry::from_factories(&[replay_factory]);
     let participants = [player(1), player(2)];
     let run = pick_round(&registry, 0);

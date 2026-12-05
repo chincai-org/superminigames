@@ -12,6 +12,7 @@ members = [
     "crates/games/xiangqi",
     "crates/games/shogi",
     "crates/games/doushouqi",
+    "tools/botclient",
 ]
 
 [profile.release]

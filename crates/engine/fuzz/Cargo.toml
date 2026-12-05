@@ -1,0 +1,26 @@
+[package]
+name = "superminigames-engine-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+superminigames-engine = { path = ".." }
+superminigames-core = { path = "../../core", features = ["test-support"] }
+superminigames-logic = { path = "../../logic" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "sync", "test-util"] }
+
+[[bin]]
+name = "engine_commands"
+path = "fuzz_targets/engine_commands.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

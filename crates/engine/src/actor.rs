@@ -13,8 +13,7 @@
 
 use std::time::Duration;
 use superminigames_core::config::{MatchConfig, SettingsUpdate};
-use superminigames_core::game::{GameAction, GameEvent};
-use superminigames_core::ids::{GameId, JoinCode, LobbyId, MatchId, Player, PlayerId, Visibility};
+use superminigames_core::ids::{LobbyId, MatchId, Player, PlayerId, Visibility};
 use superminigames_logic::phase::{Phase, PhaseTrigger, next_phase};
 
 use tokio::sync::{mpsc, oneshot};
@@ -25,11 +24,11 @@ use crate::lobby::{LOBBY_IDLE_TIMEOUT, Lobby};
 use crate::presence::{apply_round_start, final_ranking};
 use crate::registry::GameRegistry;
 use crate::report::{
-    LobbySnapshot, MatchReport, PlayerState, PlayerStatus, RoundRecord, RoundStatus, SkipReason,
-    Standing,
+    MatchReport, PlayerState, PlayerStatus, RoundRecord, RoundStatus, SkipReason, Standing,
 };
 use crate::round::{RoundEvent, RoundInputError, RoundRunner, StartFailed, forfeit_record};
 use crate::selection::{first_mover_seat, opening_bit, pick};
+pub use crate::types::{Command, EngineEvent};
 
 /// The inbox depth used by [`spawn_engine`] unless the server overrides
 /// `EngineOptions::inbox_capacity` (ARC-2, SCP-4).
@@ -42,65 +41,6 @@ pub const DEFAULT_EVENT_CAPACITY: usize = 64;
 /// How long the actor pauses between two round slots so players see the result
 /// and can reconnect before the next presence check (SCP-4, RND-15, DEC-75).
 pub const ROUND_BREAK: Duration = Duration::from_secs(5);
-
-/// A command the server sends to one actor (TYP-1, ARC-2).
-#[derive(Clone, Debug)]
-pub enum Command {
-    /// A player joins an open lobby (LOB-2, LOB-3).
-    Join {
-        player: Player,
-        code: Option<JoinCode>,
-    },
-    /// A player leaves the lobby or the match (LOB-11, LOB-15, section 8).
-    Leave { player: PlayerId },
-    /// A seated player sets or clears Ready (LOB-5).
-    SetReady { player: PlayerId, ready: bool },
-    /// The host replaces the lobby settings (LOB-6).
-    UpdateSettings {
-        player: PlayerId,
-        update: SettingsUpdate,
-    },
-    /// The host cancels the lobby (LOB-10).
-    Cancel { player: PlayerId },
-    /// The host starts the match with the server-drawn seed (LOB-9, SRV-10).
-    StartMatch { player: PlayerId, seed: u64 },
-    /// A transport connection change from the server (LOB-15, PRS-1).
-    Connection { player: PlayerId, connected: bool },
-    /// In-round game input (section 7).
-    Input {
-        player: PlayerId,
-        action: GameAction,
-        lag_credit_ms: u32,
-        received_at: Instant,
-    },
-}
-
-/// Something an actor publishes to the server (TYP-1, ARC-3).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngineEvent {
-    /// The client-visible lobby state after an accepted command (PRO-14).
-    LobbyChanged(LobbySnapshot),
-    /// A validated phase transition (ARC-3, section 12.1).
-    PhaseChanged(Phase),
-    /// A slot is starting (section 5, stage B).
-    RoundStarting {
-        round_index: u32,
-        game: GameId,
-        participants: Vec<PlayerId>,
-        time_limit_secs: u64,
-    },
-    /// An event the running game produced (GAM-6).
-    Game { round_index: u32, event: GameEvent },
-    /// A player's observable presence (PRS-6).
-    PlayerStatus {
-        player: PlayerId,
-        status: PlayerStatus,
-    },
-    /// A slot finished (MTH-2, stage B).
-    RoundFinished(RoundRecord),
-    /// The match is over (MTH-3).
-    MatchFinished(MatchReport),
-}
 
 /// How [`spawn_engine`] is configured (TYP-1, ARC-9).
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +91,38 @@ impl EngineHandle {
         }
         match receiver.await {
             Ok(result) => result,
+            Err(_) => Err(on_stop),
+        }
+    }
+
+    /// Enqueues a command without ever waiting for inbox capacity (SRV-12).
+    ///
+    /// The signature is [`EngineHandle::send`]'s, and so is everything that
+    /// happens after the enqueue: the command's own typed result comes back
+    /// unchanged, and a stopped actor answers [`terminal_error`] exactly as
+    /// `send` would. The single difference is the enqueue step, which is
+    /// `try_send`: a full inbox answers [`EngineError::Busy`] *without*
+    /// enqueuing and *without* waiting, so a caller that must not block (the
+    /// WebSocket dispatch path, SRV-12/T-SRV-9) can refuse one command instead
+    /// of stalling the connection.
+    ///
+    /// Waiting on the actor's answer is still required and is bounded by the
+    /// actor's own turn: the reply only says whether the command was accepted.
+    ///
+    /// # Errors
+    /// [`EngineError::Busy`] when the inbox is full. Otherwise the command's own
+    /// [`EngineError`], as with [`EngineHandle::send`].
+    pub async fn try_send(&self, command: Command) -> Result<(), EngineError> {
+        let on_stop = terminal_error(&command);
+        let (reply, receiver) = oneshot::channel();
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.inbox.try_send(Envelope { command, reply })
+        {
+            return Err(EngineError::Busy);
+        }
+        match receiver.await {
+            Ok(result) => result,
+            // The inbox closed between `try_send` and the actor's turn.
             Err(_) => Err(on_stop),
         }
     }
@@ -586,13 +558,14 @@ impl Actor {
             player,
             status: PlayerStatus::Removed,
         });
-        if self.runner.is_some() {
+        if let Some(runner) = self.runner.as_mut() {
             self.left_mid_match = true;
             let round_index = self.current_round;
-            let events = match self.runner.as_mut() {
-                Some(runner) => runner.forfeit(player, now),
-                None => Vec::new(),
-            };
+            let before = runner.left().len();
+            let events = runner.forfeit(player, now);
+            // LOB-17: a `Leave` mid-round leaves the round too, so the server
+            // learns the same thing it would from an expired grace.
+            self.publish_left_round(round_index, before);
             self.publish_round_events(round_index, events);
             return;
         }
@@ -784,10 +757,13 @@ impl Actor {
                 Wake::Input(None) => return false,
                 Wake::Grace => {
                     self.last_command = Instant::now();
-                    let step = match self.runner.as_mut() {
-                        Some(runner) => runner.expire(Instant::now()),
-                        None => break,
+                    let Some(runner) = self.runner.as_mut() else {
+                        break;
                     };
+                    let before = runner.left().len();
+                    let step = runner.expire(Instant::now());
+                    // PRS-6, PRS-7, PRO-14: the expired players left this round.
+                    self.publish_left_round(round_index, before);
                     self.publish_round_events(round_index, step.events);
                     if self.overloaded {
                         return false;
@@ -926,6 +902,26 @@ impl Actor {
             None => Vec::new(),
         };
         self.publish_round_events(round_index, events);
+    }
+
+    /// Publishes one [`EngineEvent::RoundDisqualified`] for every participant
+    /// appended to the runner's `left` list since `before` (PRS-6, PRS-7).
+    ///
+    /// The list only grows, so its length before a step is where that step's
+    /// entries begin, and they are published in the order the runner recorded
+    /// them. Nothing is published when the runner is gone: a round that ended
+    /// (TMR-4) has no later input to reject.
+    fn publish_left_round(&mut self, round_index: u32, before: usize) {
+        let newly: Vec<PlayerId> = match self.runner.as_ref() {
+            Some(runner) => runner.left()[before..].to_vec(),
+            None => return,
+        };
+        for player in newly {
+            self.publish(EngineEvent::RoundDisqualified {
+                round_index,
+                player,
+            });
+        }
     }
 
     fn publish_round_events(&mut self, round_index: u32, events: Vec<RoundEvent>) {

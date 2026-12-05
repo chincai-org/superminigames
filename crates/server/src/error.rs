@@ -76,6 +76,9 @@ pub enum ConfigError {
         value: u64,
         floor: u64,
     },
+    /// A count that must be at least one is not (SEC-9).
+    #[error("{name} is {value}, must be greater than zero")]
+    NotPositive { name: &'static str, value: u64 },
 }
 
 impl ConfigError {

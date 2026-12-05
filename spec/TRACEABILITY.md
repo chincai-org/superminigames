@@ -1,7 +1,7 @@
 # Traceability (generated, do not edit)
 
 Generated from `spec/SPEC.md` by `spec/traceability.py`.
-MUST requirements: 128. Uncovered: 0.
+MUST requirements: 129. Uncovered: 0.
 
 | Requirement | Verified by |
 |---|---|
@@ -65,6 +65,7 @@ MUST requirements: 128. Uncovered: 0.
 | PRO-18 | tests: T-PRO-11 |
 | PRO-19 | tests: T-PRO-10 |
 | PRO-20 | tests: T-SRV-8 |
+| PRO-21 | tests: T-PRO-12 |
 | PRS-4 | tests: T-SCR-9, T-PRS-4 |
 | PRS-6 | tests: T-PRS-1, T-PRS-8, T-PRS-11 |
 | PRS-7 | tests: T-PRS-8 |

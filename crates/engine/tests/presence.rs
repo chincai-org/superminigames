@@ -229,7 +229,7 @@ fn t_scr_9_a_removed_player_keeps_points_but_ranks_last() {
 
 #[test]
 fn t_fin_1_ties_share_a_rank_and_keep_seat_order() {
-    // REQ: FIN-1, T-SCR-8
+    // REQ: FIN-1
     let mut a = state(0, true);
     a.total_points = 15;
     let mut b = state(1, true);

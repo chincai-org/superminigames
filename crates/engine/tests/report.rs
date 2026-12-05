@@ -126,7 +126,7 @@ fn t_typ_1_round_record_holds_a_scored_and_a_skipped_round() {
 
 #[test]
 fn t_mth_3_the_report_ranks_every_seated_player_in_seat_order() {
-    // REQ: MTH-3, FIN-1, T-SCR-9
+    // REQ: MTH-3, FIN-1
     let states = vec![
         state(0, Standing::InMatch, 3),
         state(1, Standing::Removed, 9),

@@ -3,9 +3,13 @@
 //! are absorbing, `Cancelled` is reachable only from `Lobby` (cancel, host
 //! leaving, idle timeout) or from any non-terminal phase by overload, and
 //! `InRound` is reachable only from `Starting`).
+//!
+//! VER-19: proptest covers the VER-14 properties over arbitrary inputs until
+//! Verus lands in T8.2.
 
 use std::collections::BTreeSet;
 
+use proptest::prelude::*;
 use superminigames_logic::phase::{Phase, PhaseTrigger, next_phase};
 
 const PHASES: [Phase; 6] = [
@@ -278,5 +282,147 @@ fn t_arc_5_round_finished_moves_on_or_ends_the_match() {
             _ => None,
         };
         assert_eq!(to, expected, "RoundFinished + {trigger:?}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn t_arc_5_ver_14_properties_hold_for_arbitrary_inputs(
+        phase in prop_oneof![
+            Just(Phase::Lobby),
+            Just(Phase::Starting),
+            Just(Phase::InRound),
+            Just(Phase::RoundFinished),
+            Just(Phase::MatchFinished),
+            Just(Phase::Cancelled),
+        ],
+        trigger in prop_oneof![
+            Just(PhaseTrigger::StartMatch),
+            Just(PhaseTrigger::Cancel),
+            Just(PhaseTrigger::HostLeft),
+            Just(PhaseTrigger::PresenceCheckFailed),
+            Just(PhaseTrigger::SlotSkipped),
+            Just(PhaseTrigger::AttemptSucceeded),
+            Just(PhaseTrigger::RoundEnded),
+            Just(PhaseTrigger::RoundAborted),
+            Just(PhaseTrigger::MoreSlotsRemain),
+            Just(PhaseTrigger::LastSlotProcessed),
+            Just(PhaseTrigger::MatchForfeited),
+            Just(PhaseTrigger::IdleTimeout),
+            Just(PhaseTrigger::Overload),
+        ],
+    ) {
+        // REQ: ARC-5, VER-14, VER-19
+        // Section 12.1's reachable table, listed independently of the implementation.
+        let table: BTreeSet<(Phase, PhaseTrigger, Phase)> = [
+            (Phase::Lobby, PhaseTrigger::StartMatch, Phase::Starting),
+            (Phase::Lobby, PhaseTrigger::Cancel, Phase::Cancelled),
+            (Phase::Lobby, PhaseTrigger::HostLeft, Phase::Cancelled),
+            (Phase::Lobby, PhaseTrigger::IdleTimeout, Phase::Cancelled),
+            (Phase::Lobby, PhaseTrigger::Overload, Phase::Cancelled),
+            (
+                Phase::Starting,
+                PhaseTrigger::PresenceCheckFailed,
+                Phase::MatchFinished,
+            ),
+            (
+                Phase::Starting,
+                PhaseTrigger::SlotSkipped,
+                Phase::RoundFinished,
+            ),
+            (
+                Phase::Starting,
+                PhaseTrigger::RoundAborted,
+                Phase::RoundFinished,
+            ),
+            (
+                Phase::Starting,
+                PhaseTrigger::AttemptSucceeded,
+                Phase::InRound,
+            ),
+            (
+                Phase::Starting,
+                PhaseTrigger::MatchForfeited,
+                Phase::MatchFinished,
+            ),
+            (Phase::Starting, PhaseTrigger::Overload, Phase::Cancelled),
+            (
+                Phase::InRound,
+                PhaseTrigger::RoundEnded,
+                Phase::RoundFinished,
+            ),
+            (
+                Phase::InRound,
+                PhaseTrigger::RoundAborted,
+                Phase::RoundFinished,
+            ),
+            (Phase::InRound, PhaseTrigger::Overload, Phase::Cancelled),
+            (
+                Phase::RoundFinished,
+                PhaseTrigger::MoreSlotsRemain,
+                Phase::Starting,
+            ),
+            (
+                Phase::RoundFinished,
+                PhaseTrigger::LastSlotProcessed,
+                Phase::MatchFinished,
+            ),
+            (
+                Phase::RoundFinished,
+                PhaseTrigger::MatchForfeited,
+                Phase::MatchFinished,
+            ),
+            (
+                Phase::RoundFinished,
+                PhaseTrigger::Overload,
+                Phase::Cancelled,
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let to = transition(phase, trigger);
+
+        // VER-14: `MatchFinished` and `Cancelled` are absorbing for every trigger.
+        prop_assert_eq!(next_phase(Phase::MatchFinished, trigger), None);
+        prop_assert_eq!(next_phase(Phase::Cancelled, trigger), None);
+
+        // VER-14: `Cancelled` comes only from `Lobby` (cancel, host leaving, idle
+        // timeout) or from any non-terminal phase by overload.
+        if to == Some(Phase::Cancelled) {
+            let allowed = matches!(
+                (phase, trigger),
+                (
+                    Phase::Lobby,
+                    PhaseTrigger::Cancel | PhaseTrigger::HostLeft | PhaseTrigger::IdleTimeout
+                ) | (_, PhaseTrigger::Overload)
+            );
+            prop_assert!(
+                allowed,
+                "{:?} + {:?} reached Cancelled outside the VER-14 rule",
+                phase,
+                trigger
+            );
+        }
+
+        // VER-14: `InRound` comes only from `Starting` on a successful attempt.
+        if to == Some(Phase::InRound) {
+            prop_assert_eq!(phase, Phase::Starting);
+            prop_assert_eq!(trigger, PhaseTrigger::AttemptSucceeded);
+        }
+
+        // Section 12.1 is total and is the only source of transitions: the returned
+        // phase must equal the table's row for this `(phase, trigger)` input.
+        let expected = table
+            .iter()
+            .find(|(p, t, _)| *p == phase && *t == trigger)
+            .map(|(_, _, to)| *to);
+        prop_assert_eq!(
+            to,
+            expected,
+            "{:?} + {:?} disagreed with the section 12.1 table",
+            phase,
+            trigger
+        );
     }
 }

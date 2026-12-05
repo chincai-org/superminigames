@@ -1021,7 +1021,7 @@ fn quiet_game() -> Box<dyn Game> {
 
 #[tokio::test(start_paused = true)]
 async fn t_prs_11_mid_round_disconnect_emits_away_then_present() {
-    // REQ: PRS-6, PRS-7, T-PRS-8, T-PRS-11
+    // REQ: PRS-6, PRS-7
     let (handle, mut events) = spawn(1, 3);
     ready_and_start(&handle).await;
     let participants = round_participants(&mut events).await;
@@ -1088,7 +1088,7 @@ async fn t_prs_10_all_graces_expired_end_the_round_immediately() {
 
 #[tokio::test(start_paused = true)]
 async fn t_tmr_2_a_game_wakeup_ticks_once_and_never_spins() {
-    // REQ: GAM-6, TMR-2, T-TMR-6
+    // REQ: GAM-6, TMR-2
     // The scripted game asks to be ticked at `round_start` (t = 0) and reports
     // the same instant again after that tick. A repeated instant must not be
     // re-armed, or the actor would spin instead of waiting.

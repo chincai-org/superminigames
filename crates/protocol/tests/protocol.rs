@@ -221,6 +221,13 @@ fn server_messages() -> Vec<ServerMessage> {
             message: "the lobby is starting".to_string(),
         },
         ServerMessage::Pong { nonce: 42 },
+        // Appended rather than placed next to `PublicLobbies` (where PRO-7 lists
+        // it): the golden fixtures index this vector by position, so a new
+        // variant goes at the end to keep every existing index pointing at the
+        // message it was recorded for.
+        ServerMessage::LobbyCode {
+            code: join_code("AB12CD"),
+        },
     ]
 }
 
@@ -428,8 +435,9 @@ fn garbage_is_malformed_not_a_panic() {
 // ---------------------------------------------------------------------------
 
 #[test]
-// REQ: PRO-16, SRV-10, T-PRO-7
-fn t_pro_16_a_seed_field_is_rejected() {
+// TEST: T-PRO-7
+// REQ: PRO-16, SRV-10
+fn t_pro_7_a_seed_field_is_rejected() {
     // A `CreateLobby` whose config carries a seed (PRO-16, SRV-10).
     let nested = msgpack(serde_json::json!({
         "v": PROTOCOL_VERSION,
@@ -495,7 +503,8 @@ fn t_pro_16_a_seed_field_is_rejected() {
     };
     assert_eq!(update.rounds, None);
 
-    // And an unknown field on the message itself.
+    // And an unknown field on the message itself: PRO-16's `deny_unknown_fields`
+    // guards the message struct too, not only its nested `config` field.
     let unknown = msgpack(serde_json::json!({
         "v": PROTOCOL_VERSION,
         "msg": { "CreateLobby": { "config": { "rounds": 3, "round_time_limit_secs": 360, "max_absent_round_starts": 3, "filter": { "BanList": [] } }, "visibility": "public", "score": 1 } }
@@ -505,8 +514,9 @@ fn t_pro_16_a_seed_field_is_rejected() {
         ErrorCode::MalformedMessage
     );
 
-    // Control: the same frame without `score` decodes, so the rejection above
-    // is caused by the unknown field and not by an unrelated invalid value.
+    // Control: the same frame without `score` decodes, so the rejection above is
+    // `deny_unknown_fields` on the message (PRO-16) and not an unrelated invalid
+    // value.
     let control = msgpack(serde_json::json!({
         "v": PROTOCOL_VERSION,
         "msg": { "CreateLobby": { "config": { "rounds": 3, "round_time_limit_secs": 360, "max_absent_round_starts": 3, "filter": { "BanList": [] } }, "visibility": "public" } }
@@ -520,8 +530,117 @@ fn t_pro_16_a_seed_field_is_rejected() {
 }
 
 #[test]
-// REQ: PRO-15, SRV-5, T-PRO-7
-fn t_pro_15_a_public_lobby_entry_carries_no_secret() {
+// TEST: T-PRO-12
+// REQ: PRO-3, PRO-16, PRO-21
+fn t_pro_12_a_client_supplied_join_code_is_malformed() {
+    // PRO-21: the client never supplies a join code, so a code smuggled into the
+    // visibility enum is not a `LobbyVisibility` and the frame is malformed.
+    let smuggled = msgpack(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "msg": {
+            "CreateLobby": {
+                "config": {
+                    "rounds": 3,
+                    "round_time_limit_secs": 360,
+                    "max_absent_round_starts": 3,
+                    "filter": { "BanList": [] }
+                },
+                "visibility": { "private": "AB12CD" }
+            }
+        }
+    }));
+    assert_eq!(
+        decode_client(&smuggled)
+            .expect_err("PRO-21: a client-supplied code is rejected")
+            .code(),
+        ErrorCode::MalformedMessage
+    );
+
+    // PRO-3: enums are externally tagged and `Private` carries no payload. PRO-16
+    // also fixes the wire spelling to snake_case, so `Private` is not a variant
+    // name at all - either way a code has nowhere to go.
+    let tagged = msgpack(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "msg": {
+            "CreateLobby": {
+                "config": {
+                    "rounds": 3,
+                    "round_time_limit_secs": 360,
+                    "max_absent_round_starts": 3,
+                    "filter": { "BanList": [] }
+                },
+                "visibility": { "Private": "AB12CD" }
+            }
+        }
+    }));
+    assert_eq!(
+        decode_client(&tagged)
+            .expect_err("PRO-3: a payload on a unit visibility is rejected")
+            .code(),
+        ErrorCode::MalformedMessage
+    );
+
+    // PRO-16: `deny_unknown_fields` on `ClientMessage` rejects a code carried
+    // beside `update` rather than inside the visibility field.
+    let update = msgpack(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "msg": {
+            "UpdateSettings": {
+                "update": {},
+                "code": "AB12CD"
+            }
+        }
+    }));
+    assert_eq!(
+        decode_client(&update)
+            .expect_err("PRO-16: a code beside `update` is rejected")
+            .code(),
+        ErrorCode::MalformedMessage
+    );
+
+    // Control: a valid `CreateLobby` asking for a private lobby (no code) decodes,
+    // so the rejections above are the code and not the shape (PRO-21).
+    let control = msgpack(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "msg": {
+            "CreateLobby": {
+                "config": {
+                    "rounds": 3,
+                    "round_time_limit_secs": 360,
+                    "max_absent_round_starts": 3,
+                    "filter": { "BanList": [] }
+                },
+                "visibility": "private"
+            }
+        }
+    }));
+    let decoded = decode_client(&control).expect("the control frame is valid");
+    let ClientMessage::CreateLobby { visibility, .. } = decoded.msg else {
+        panic!("PRO-21: the control frame is a CreateLobby");
+    };
+    assert_eq!(visibility, LobbyVisibility::Private);
+
+    // Control: the identical `UpdateSettings` frame without `code` decodes, so the
+    // rejection above is the `code` field and not the message shape (PRO-16).
+    let no_code = msgpack(serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "msg": {
+            "UpdateSettings": {
+                "update": {}
+            }
+        }
+    }));
+    let decoded = decode_client(&no_code).expect("the control frame is valid");
+    let ClientMessage::UpdateSettings { update } = decoded.msg else {
+        panic!("PRO-16: the control frame is an UpdateSettings");
+    };
+    assert_eq!(update.rounds, None);
+}
+
+#[test]
+// TEST: T-PRO-7
+// REQ: PRO-15, SRV-5
+fn t_pro_7_a_public_lobby_entry_carries_no_secret() {
     let lobby_id = lobby(7);
     let message = ServerMessage::PublicLobbies {
         lobbies: vec![PublicLobby {
@@ -535,6 +654,12 @@ fn t_pro_15_a_public_lobby_entry_carries_no_secret() {
     };
     let frame = encode_server(&ServerEnvelope::new(message.clone())).expect("encodes");
     let keys = keys_of(&frame);
+    // `keys_of` reports only the spellings listed in its own `names` array, so
+    // that array is this blacklist: a forbidden spelling missing from it is
+    // invisible here, and a `PublicLobby` field
+    // (crates/protocol/src/server_msg.rs:47-60) that leaks a player identity
+    // passes until its spelling is added to both lists. This is a substring scan
+    // of the frame, not a general MessagePack key walk.
     for forbidden in [
         "seed",
         "code",
@@ -542,26 +667,58 @@ fn t_pro_15_a_public_lobby_entry_carries_no_secret() {
         "player",
         "player_id",
         "players",
+        "host_id",
+        "account",
+        "account_id",
+        "owner",
+        "creator",
+        "uuid",
+        "session",
+        "session_token",
+        "token",
+        "private",
+        "replay",
+        "rng",
     ] {
         assert!(
             !keys.contains(forbidden),
             "PRO-15: a public lobby entry must not carry `{forbidden}`, saw {keys:?}"
         );
     }
+    // A bare `host` key is the identity spelling `Lobby` itself uses, but the
+    // substring scan cannot report it: the entry must carry `host_name`, whose
+    // bytes contain `host`, so a hit there would be indistinguishable from the
+    // allowed key. Check the bare key exactly as the encoder writes it: fixstr
+    // length 4 (`0xa4`) followed by `host`.
+    assert!(
+        !contains(&frame, b"\xa4host"),
+        "PRO-15: a public lobby entry must not carry a bare `host` player id"
+    );
     assert!(
         keys.contains("host_name"),
         "PRO-15 names the host, not an id"
     );
     assert!(keys.contains("lobby_id"), "PRO-15 keeps the lobby id");
+    // The allowed shape must be present as a whole, so an empty or partial entry
+    // cannot pass on the absences above alone.
+    for required in [
+        "seats_taken",
+        "max_seats",
+        "rounds",
+        "round_time_limit_secs",
+    ] {
+        assert!(
+            keys.contains(required),
+            "PRO-15: a public lobby entry must carry `{required}`, saw {keys:?}"
+        );
+    }
 
-    // The host's name is present, the host's player id is not.
+    // The comments and scan above are the whole PRO-15 absence check: `PublicLobby`
+    // (crates/protocol/src/server_msg.rs:47-60) has no player-id field, so there
+    // is no id value bound here to look for in the bytes. A player id can only
+    // reach this entry as a new field, whose spelling `keys_of` has to name.
     let decoded = decode_server(&frame).expect("decodes");
     assert_eq!(decoded, ServerEnvelope::new(message));
-    let host_id = player(2);
-    assert!(
-        !contains(&frame, &host_id.0.as_bytes()[..]),
-        "PRO-15: a player id must not appear in a public lobby entry"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1033,6 +1190,7 @@ fn server_variant_name(message: &ServerMessage) -> &'static str {
     match message {
         ServerMessage::LobbyState { .. } => "LobbyState",
         ServerMessage::PublicLobbies { .. } => "PublicLobbies",
+        ServerMessage::LobbyCode { .. } => "LobbyCode",
         ServerMessage::QueueStatus { .. } => "QueueStatus",
         ServerMessage::MatchFound { .. } => "MatchFound",
         ServerMessage::RoundStarting { .. } => "RoundStarting",
@@ -1082,6 +1240,15 @@ fn keys_of(frame: &[u8]) -> BTreeSet<String> {
         "player",
         "player_id",
         "players",
+        "host_id",
+        "account",
+        "account_id",
+        "owner",
+        "creator",
+        "uuid",
+        "session",
+        "session_token",
+        "token",
         "private",
         "code",
         "join_code",

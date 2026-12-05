@@ -112,6 +112,18 @@ ALLOWED_NORMAL = {
     # workspace package names are known. The server registers the same crates
     # (WSP-4), so it is granted them there too.
     "superminigames-client": {"superminigames-protocol", "superminigames-core"},
+    # T3.7: the bot tool is a lib + bin outside the game service. It speaks the
+    # wire protocol over a real TLS WebSocket, exactly like the server's gateway
+    # tests, so it needs the same client transport and nothing from the server.
+    "superminigames-botclient": {
+        "superminigames-protocol",
+        "superminigames-core",
+        "tokio-tungstenite",
+        "rustls",
+        "futures-util",
+        "tokio",
+        "thiserror",
+    },
 }
 
 # spec 1.1: one crate per game, depending on `core` and the RNG crates only.
@@ -129,7 +141,10 @@ SHARED_TOOLING = {
 # SHARED_TOOLING these are not generic: they exist because a specific crate's
 # tests need a real peer (the server tests need a WebSocket client).
 DEV_TOOLING = {
-    "superminigames-server": {"tokio-tungstenite"},
+    # T3.7: the end-to-end tests drive two real bots, so the server crate has a
+    # dev-only dependency on the bot tool. It is never a runtime dependency of
+    # the server, and the bot crate never depends on the server.
+    "superminigames-server": {"tokio-tungstenite", "superminigames-botclient"},
 }
 
 

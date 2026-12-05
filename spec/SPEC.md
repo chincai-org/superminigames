@@ -310,6 +310,7 @@ pub enum EngineEvent {
     RoundStarting { round_index: u32, game: GameId, participants: Vec<PlayerId>, time_limit_secs: u64 },
     Game { round_index: u32, event: GameEvent },
     PlayerStatus { player: PlayerId, status: PlayerStatus },
+    RoundDisqualified { round_index: u32, player: PlayerId },
     RoundFinished(RoundRecord),
     MatchFinished(MatchReport),
 }
@@ -470,7 +471,7 @@ pub fn uniform_index(rng: &mut ChaCha8Rng, n: usize) -> usize {
 - PRS-3: If `absent_streak >= K` after the update, the player becomes `Removed` immediately. Removal is permanent (PRS-4). The engine emits `PlayerStatus::Removed`.
 - PRS-4: A Removed player MUST NOT become a participant again, even if later connected. A Removed player scores no points in later rounds, keeps their existing `total_points`, and appears in the final ranking below every player who was not Removed (FIN-1).
 - PRS-5: A player who is not Removed and is Present at a round start is a participant, with no further action required. This is how a player who timed out or left in an earlier round returns.
-- PRS-6: **Reconnect grace (Confirmed: 30 s, the clock keeps running).** When a participant disconnects mid-round (`Connection { connected: false }`), the engine MUST emit `PlayerStatus::Away` and start a grace period of `RECONNECT_GRACE`; it MUST NOT pause the game or its clocks. If the player reconnects within the grace, the engine emits `PlayerStatus::Present` and the player continues the same round. When the grace expires, the player is round-disqualified for that round only: the engine marks them left and ticks `GameInput::PlayerLeft`; if the game's `result()` still has no outcome for them, the engine records `NoResult(LeftRound)`. If the game does determine an outcome (for example it ranks them and continues), that outcome stands.
+- PRS-6: **Reconnect grace (Confirmed: 30 s, the clock keeps running).** When a participant disconnects mid-round (`Connection { connected: false }`), the engine MUST emit `PlayerStatus::Away` and start a grace period of `RECONNECT_GRACE`; it MUST NOT pause the game or its clocks. If the player reconnects within the grace, the engine emits `PlayerStatus::Present` and the player continues the same round. When the grace expires, the player is round-disqualified for that round only: the engine marks them left, emits `EngineEvent::RoundDisqualified { round_index, player }` and ticks `GameInput::PlayerLeft`; if the game's `result()` still has no outcome for them, the engine records `NoResult(LeftRound)`. If the game does determine an outcome (for example it ranks them and continues), that outcome stands.
 - PRS-7: A player whose grace has expired does NOT rejoin the running round: their inputs for the rest of that round MUST be rejected (`PlayerLeftRound`) even if they reconnect, and they may play again from the next round start, subject to PRS-5. A disconnect in `Phase::Lobby` has no grace (LOB-15).
 - PRS-8: Round disqualification (timer expiry or leaving mid-round) MUST NOT change `Standing` and MUST NOT change `absent_streak`. Only round-start checks change the streak.
 - PRS-9: Round-disqualified players still count as InMatch for the match end condition.
@@ -617,8 +618,8 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-3: Messages encode with `rmp_serde::to_vec_named` (maps with field names), so optional fields can be added compatibly (PRO-2). Enums use serde's default external tagging.
 - PRO-4: Engine-internal state, RNG state and replay logs MUST NOT appear in protocol types. The server owns the mapping between protocol types and engine types.
 - PRO-5: The protocol is command/event based. Clients send commands. The server validates and broadcasts authoritative events. Clients MUST NOT send scores, places or outcomes; the server MUST NOT accept them.
-- PRO-6: Client to server (`ClientMessage`): `CreateLobby { config, visibility }` (`config` is a `LobbyConfig`, PRO-16), `JoinLobby { target }` (`target` is a `LobbyRef`, PRO-20), `ListPublicLobbies`, `JoinQueue { preset }`, `LeaveQueue`, `LeaveLobby`, `SetReady { ready }`, `UpdateSettings { update }`, `StartMatch`, `CancelLobby`, `GameInput { action }`, `Ping { nonce }`.
-- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `InputRejected { round_index, reason }`, `LobbyClosed { reason }`, `RoundScored { round_index, placements, points, forfeit }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
+- PRO-6: Client to server (`ClientMessage`): `CreateLobby { config, visibility }` (`config` is a `LobbyConfig`, PRO-16; `visibility` is `Public` or `Private` with no code, PRO-21), `JoinLobby { target }` (`target` is a `LobbyRef`, PRO-20), `ListPublicLobbies`, `JoinQueue { preset }`, `LeaveQueue`, `LeaveLobby`, `SetReady { ready }`, `UpdateSettings { update }`, `StartMatch`, `CancelLobby`, `GameInput { action }`, `Ping { nonce }`.
+- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `LobbyCode { code }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `InputRejected { round_index, reason }`, `LobbyClosed { reason }`, `RoundScored { round_index, placements, points, forfeit }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
 - PRO-8: Errors are structured. `ErrorCode` is an enum mapped from `LobbyError`, `InputError` and `ConfigError`, plus the server-level codes `ProtocolMismatch`, `MalformedMessage`, `RateLimited`, `ServerBusy`, `Unauthorized`, `AlreadyInLobby` and `LobbyNotFound`, and for the HTTP auth endpoints `InvalidCredentials`, `InvalidUsername`, `WeakPassword`, `UsernameTaken`, `InvalidEmail`, `EmailNotVerified` and `InvalidToken`. `message` is human-readable text only.
 - PRO-9: `GameEvent::ToPlayer` payloads MUST be delivered only to that player. Broadcast payloads go to all seated players.
 - PRO-10: The server MUST reject messages larger than 64 KiB (Default) with `MalformedMessage`.
@@ -630,8 +631,9 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-16: `LobbyConfig` is `MatchConfig` without `seed`. Client-to-server message types MUST use `#[serde(deny_unknown_fields)]`, so a `CreateLobby` or `UpdateSettings` carrying a seed is rejected as `MalformedMessage`.
 - PRO-17: **Rejections and closure.** `InputRejected { round_index, reason }` MUST be sent only to the player whose input a game rejected (it carries the engine's `GameEvent::InputRejected`). `LobbyClosed { reason }` (`host_left`, `idle_timeout`, `cancelled`, `overload`) MUST be sent to every connected seated player when a lobby is cancelled, before the server releases their connection to the lobby.
 - PRO-18: `RoundStarting.participants` MUST be in first-mover order: `participants[0]` moves first (RND-11).
-- PRO-19: **Wire mirrors.** `protocol` defines its own wire types for `LobbySnapshot`, `SkipReason`, `PlayerStatus` and `RankEntry`; the server maps between them and the engine types (PRO-4). The wire `LobbySnapshot` MUST NOT contain the match seed or a join code.
+- PRO-19: **Wire mirrors.** `protocol` defines its own wire types for `LobbySnapshot`, `SkipReason`, `PlayerStatus`, `RankEntry`, `SettingsUpdate` and `Visibility` (the wire `Visibility` is `Public` or `Private`, with no code); the server maps between them and the engine types (PRO-4). The wire `LobbySnapshot` MUST NOT contain the match seed or a join code.
 - PRO-20: `LobbyRef` is `Id(LobbyId)` (public lobbies, from the list) or `Code(JoinCode)` (private lobbies, by code alone). An unknown code and a wrong code MUST both fail with `InvalidJoinCode`, so a code never reveals whether a lobby exists.
+- PRO-21: **Join code delivery.** The client never supplies a join code: the server generates it (SRV-4). `LobbyCode { code }` MUST be sent only to the host of a private lobby: right after the lobby is created or made private, and on every re-attach of the host. No other message carries a join code.
 
 ## 15. Server, storage, and observability
 
@@ -749,7 +751,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-PRS-8: Given a participant who disconnects and reconnects within `RECONNECT_GRACE`, then no `PlayerLeft` is ticked, the clocks are never paused, the round continues and their later inputs are accepted; given they reconnect after the grace, then their inputs are rejected with `PlayerLeftRound` (PRS-6, PRS-7).
 - T-PRS-9: Given a participant who disconnects after the presence snapshot but before `initialize` returns, then their grace starts at `at_ms = 0` and `PlayerLeft` is ticked only if they have not returned when it expires (RND-13).
 - T-PRS-10: Given every participant's grace expires mid-round, then the round ends immediately without waiting for the deadline (RND-13).
-- T-PRS-11: Given a participant disconnects mid-round, then `PlayerStatus::Away` is emitted at once, and `PlayerStatus::Present` on a reconnect within the grace (PRS-6).
+- T-PRS-11: Given a participant disconnects mid-round, then `PlayerStatus::Away` is emitted at once, and `PlayerStatus::Present` on a reconnect within the grace; if the grace expires instead, `RoundDisqualified { round_index, player }` is emitted before the round ends (PRS-6).
 
 ### Timers and in-round loop
 
@@ -793,6 +795,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-PRO-9: Given a lobby that is cancelled (host leaves, idle timeout or overload), then every connected seated player receives `LobbyClosed` with the matching reason (PRO-17).
 - T-PRO-10: Given a `LobbyState` sent after `StartMatch`, then it contains neither the seed nor a join code (PRO-19, SRV-10).
 - T-PRO-11: Given a round start, then `RoundStarting.participants[0]` is the first mover (PRO-18, RND-11).
+- T-PRO-12: Given a private lobby, then only the host receives `LobbyCode` (on creation, when made private, and on re-attach), no other message contains a join code, and a client-supplied code is rejected as `MalformedMessage` (PRO-21).
 
 ### Server and storage
 
@@ -803,7 +806,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-SRV-5: Given two `StartMatch` commands in two lobbies, then the seeds passed to the engines come from the server's CSPRNG and differ, and no client-supplied seed is used (SRV-10, SEC-18).
 - T-SRV-6: Given a valid session token, when a player reconnects after a disconnect, then they resume as the same `PlayerId` (SRV-2).
 - T-SRV-7: Given a client that stops reading, then its outbound queue fills, the server disconnects it, and the engine is never blocked (SRV-7, ARC-8).
-- T-SRV-8: Given a private lobby, when a player sends `JoinLobby` with only its code, then they are seated; given any unknown or wrong code, then `InvalidJoinCode` (PRO-20, SRV-14).
+- T-SRV-8: Given a private lobby whose host received `LobbyCode`, when a player sends `JoinLobby` with only that code, then they are seated; given any unknown or wrong code, then `InvalidJoinCode` (PRO-20, SRV-14).
 - T-SRV-9: Given a full engine inbox, then the command is answered `ServerBusy` and is not dropped silently (SRV-12).
 - T-STO-1: Given a finished match and a storage backend that fails, then the match still completes normally and the result is retried (STO-6).
 - T-STO-2: Given a finished match with replay recording off, then no replay log is stored (STO-3).
@@ -901,6 +904,8 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 | DEC-74 | `Leave` during a match forfeits the match: removed at once, the opponent wins. | Confirmed | Treat as a disconnect with grace, or resign the current game only. |
 | DEC-75 | A `ROUND_BREAK` of 5 s separates rounds, so players see results and can reconnect before the presence check. | Default | Other length, or no break. |
 | DEC-76 | Move-input size budget is 48 bytes: with named-map MessagePack the envelope costs 29 bytes (a 4-byte chess move is 33 bytes, an 11-byte checkers chain 40). The earlier 32-byte figure was an unmeasured guess. | Default (measured) | Compact array encoding for hot messages. |
+| DEC-77 | The client never supplies a join code; the server generates it and sends it only to the host in `LobbyCode`. No snapshot or other message carries a code. | Default | Include the code in the host's `LobbyState`. |
+| DEC-78 | The engine emits `RoundDisqualified { round_index, player }` when a grace expires (approved while building M3). | Confirmed | No event; rely on `RoundScored`. |
 
 ## 19. Verification and change policy
 
@@ -1225,7 +1230,7 @@ Decision: a three-entry home screen and a board-first match screen. Players spen
 
 - UIX-1: The home screen MUST offer exactly these entries: Play now (joins the queue), Browse lobbies, Create lobby.
 - UIX-2: The lobby list SHOULD show host, seats, rounds and time per round, refresh every 3 s while open (rate-limited, SEC-9), and have a "Join by code" field for private lobbies.
-- UIX-3: The lobby room SHOULD show both seats with ready state, a Ready button and Leave; the host also sees settings (disabled while anyone is Ready, LOB-6) and Start.
+- UIX-3: The lobby room SHOULD show both seats with ready state, a Ready button and Leave; the host also sees settings (disabled while anyone is Ready, LOB-6) and Start. The host of a private lobby also sees its join code (`LobbyCode`).
 - UIX-4: The match screen SHOULD fill the screen with the board, both clocks beside it (server values, counted down locally), a thin strip with "Round n of N" and running totals, Resign and Offer draw in a menu, and a connection indicator (RTT from `Ping`).
 - UIX-5: Premove MUST work as follows: when it is not the player's turn, a move can be queued; it is highlighted; one gesture cancels it; it is sent immediately when the opponent's move arrives (LAT-4); and it is cleared when rejected.
 - UIX-6: Round and match results SHOULD appear as a short overlay with places and points, then auto-continue with a visible countdown (`ROUND_BREAK`); the final screen shows ranks and "Back to home".

@@ -33,6 +33,10 @@ pub const MIN_ARGON2_T: u32 = 2;
 pub const MIN_ARGON2_P: u32 = 1;
 /// `SMG_LOG` fallback (PLAN 8.1).
 pub const DEFAULT_LOG: &str = "info";
+/// Concurrent `/ws` connections allowed from one peer address (SEC-9).
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
+/// Concurrent `/ws` connections allowed for one account (SEC-9).
+pub const DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT: usize = 4;
 
 /// Process configuration, parsed once at startup (PLAN 8.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,12 @@ pub struct Config {
     pub public_base_url: String,
     /// `SMG_LOG`: the `EnvFilter` directive for `tracing-subscriber`.
     pub log: String,
+    /// `SMG_MAX_CONNECTIONS_PER_IP`: concurrent `/ws` connections per peer
+    /// address (SEC-9).
+    pub max_connections_per_ip: usize,
+    /// `SMG_MAX_CONNECTIONS_PER_ACCOUNT`: concurrent `/ws` connections per
+    /// account (SEC-9).
+    pub max_connections_per_account: usize,
 }
 
 impl Config {
@@ -171,6 +181,25 @@ impl Config {
 
         let log = optional(&mut lookup, "SMG_LOG").unwrap_or_else(|| DEFAULT_LOG.to_owned());
 
+        // SEC-9: a cap of zero would refuse every connection, which is a
+        // misconfiguration rather than a limit, so it fails at startup.
+        let max_connections_per_ip = positive(
+            "SMG_MAX_CONNECTIONS_PER_IP",
+            ConfigError::integer(
+                "SMG_MAX_CONNECTIONS_PER_IP",
+                optional(&mut lookup, "SMG_MAX_CONNECTIONS_PER_IP")
+                    .unwrap_or_else(|| DEFAULT_MAX_CONNECTIONS_PER_IP.to_string()),
+            )?,
+        )?;
+        let max_connections_per_account = positive(
+            "SMG_MAX_CONNECTIONS_PER_ACCOUNT",
+            ConfigError::integer(
+                "SMG_MAX_CONNECTIONS_PER_ACCOUNT",
+                optional(&mut lookup, "SMG_MAX_CONNECTIONS_PER_ACCOUNT")
+                    .unwrap_or_else(|| DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT.to_string()),
+            )?,
+        )?;
+
         Ok(Self {
             bind_addr,
             metrics_addr,
@@ -190,6 +219,8 @@ impl Config {
             email_from,
             public_base_url,
             log,
+            max_connections_per_ip,
+            max_connections_per_account,
         })
     }
 }
@@ -197,6 +228,18 @@ impl Config {
 /// A variable with a default: an empty value counts as unset.
 fn optional(lookup: &mut impl FnMut(&str) -> Option<String>, name: &str) -> Option<String> {
     lookup(name).filter(|value| !value.is_empty())
+}
+
+/// A SEC-9 connection cap: any value above zero is a usable limit.
+fn positive(name: &'static str, value: usize) -> Result<usize, ConfigError> {
+    if value == 0 {
+        Err(ConfigError::NotPositive {
+            name,
+            value: value as u64,
+        })
+    } else {
+        Ok(value)
+    }
 }
 
 /// A variable with no default.

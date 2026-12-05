@@ -7,9 +7,14 @@
 //! there is no background task per key.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
+
+use crate::auth::throttle::LoginThrottle;
+use crate::http::auth::lock;
 
 /// Per-connection input rate: 20 inputs per second (SEC-9).
 pub const INPUT: RateLimit = RateLimit::new(20, Duration::from_secs(1));
@@ -38,6 +43,11 @@ impl RateLimit {
     /// `burst` tokens per `window`.
     pub const fn new(burst: u32, window: Duration) -> Self {
         Self { burst, window }
+    }
+
+    /// Whether `bucket` holds a whole token at `now`.
+    fn allows(self, bucket: &Bucket, now: Instant) -> bool {
+        bucket.tokens_at(self, now) >= 1_000
     }
 }
 
@@ -78,6 +88,17 @@ impl RateLimiter {
             .check(limit, now)
     }
 
+    /// Whether `key` may still spend a token, without spending one (SRV-4).
+    ///
+    /// SRV-4 blocks an attempt *after* five failures, so the caller must be able
+    /// to ask before it dispatches and to record only the failures; spending a
+    /// token here would charge a successful join as well.
+    pub fn allows(&self, key: &str, now: Instant) -> bool {
+        self.buckets
+            .get(key)
+            .is_none_or(|bucket| self.limit.allows(bucket, now))
+    }
+
     /// Drop buckets that have been idle long enough to be fully refilled.
     fn evict(&mut self, now: Instant) {
         let idle = self
@@ -106,16 +127,7 @@ impl Bucket {
     }
 
     fn check(&mut self, limit: RateLimit, now: Instant) -> bool {
-        let capacity = tokens_milli(limit.burst);
-        let elapsed_ms = now.saturating_duration_since(self.last).as_millis() as u64;
-        let window_ms = limit.window.as_millis() as u64;
-        // A zero window refills to full; `checked_div` keeps that explicit and
-        // avoids the manual-zero-check pattern.
-        let refill = elapsed_ms
-            .saturating_mul(capacity)
-            .checked_div(window_ms)
-            .unwrap_or(capacity);
-        self.tokens_milli = self.tokens_milli.saturating_add(refill).min(capacity);
+        self.tokens_milli = self.tokens_at(limit, now);
         self.last = now;
 
         if self.tokens_milli >= 1_000 {
@@ -125,12 +137,120 @@ impl Bucket {
             false
         }
     }
+
+    /// The tokens this bucket holds at `now`, in thousandths, without spending.
+    fn tokens_at(&self, limit: RateLimit, now: Instant) -> u64 {
+        let capacity = tokens_milli(limit.burst);
+        let elapsed_ms = now.saturating_duration_since(self.last).as_millis() as u64;
+        let window_ms = limit.window.as_millis() as u64;
+        // A zero window refills to full; `checked_div` keeps that explicit and
+        // avoids the manual-zero-check pattern.
+        let refill = elapsed_ms
+            .saturating_mul(capacity)
+            .checked_div(window_ms)
+            .unwrap_or(capacity);
+        self.tokens_milli.saturating_add(refill).min(capacity)
+    }
 }
 
 /// A token count in thousandths; keeps refill arithmetic integral (no floats).
 fn tokens_milli(tokens: u32) -> u64 {
     u64::from(tokens) * 1_000
 }
+
+/// The live connection count per IP address, capped per SEC-9.
+///
+/// A connection is counted from the moment the upgrade is admitted until the
+/// socket's task ends, so the count is held by [`ConnectionSlot`] and released by
+/// its `Drop`: an abrupt disconnect, a TLS error and a refused handshake all take
+/// the same path, which is what keeps the count honest without a cleanup task.
+#[derive(Debug, Default)]
+pub struct ConnectionCap {
+    live: Mutex<BTreeMap<IpAddr, usize>>,
+}
+
+impl ConnectionCap {
+    /// An empty counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Admit one connection from `ip`, or answer `None` at the `max` connections
+    /// SEC-9 allows for one address.
+    pub fn admit(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<ConnectionSlot> {
+        let mut live = lock(&self.live);
+        let count = live.entry(ip).or_default();
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(ConnectionSlot {
+            cap: Arc::clone(self),
+            ip,
+        })
+    }
+
+    /// How many connections `ip` currently holds (tests and logs).
+    pub fn live(&self, ip: IpAddr) -> usize {
+        lock(&self.live).get(&ip).copied().unwrap_or_default()
+    }
+}
+
+/// One admitted connection; dropping it releases the SEC-9 slot.
+#[derive(Debug)]
+pub struct ConnectionSlot {
+    cap: Arc<ConnectionCap>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let mut live = lock(&self.cap.live);
+        if let Some(count) = live.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                live.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// The SRV-4 budget for failed join attempts: one bucket per connection and one
+/// shared bucket per IP address.
+///
+/// Both must allow the attempt, and a failure is recorded in both, so one
+/// connection cannot hammer codes and neither can a whole address by opening
+/// connections. The caller spends nothing on a join that succeeds (SRV-4 limits
+/// *failed* attempts), so [`JoinLimiter::allows`] asks without spending.
+#[derive(Debug)]
+pub struct JoinLimiter {
+    connection: RateLimiter,
+    ip_key: String,
+}
+
+impl JoinLimiter {
+    /// A budget for one connection from `ip` (SRV-4).
+    pub fn new(ip: IpAddr) -> Self {
+        Self {
+            connection: RateLimiter::new(FAILED_JOIN),
+            ip_key: LoginThrottle::ip_key(ip),
+        }
+    }
+
+    /// Whether another join attempt may be forwarded to the lobby layer.
+    pub fn allows(&self, ip_limits: &Mutex<RateLimiter>, now: Instant) -> bool {
+        self.connection.allows(SELF_KEY, now) && lock(ip_limits).allows(&self.ip_key, now)
+    }
+
+    /// Records one failed attempt against both buckets (SRV-4).
+    pub fn record_failure(&mut self, ip_limits: &Mutex<RateLimiter>, now: Instant) {
+        self.connection.check_at(SELF_KEY, now);
+        lock(ip_limits).check_at(&self.ip_key, now);
+    }
+}
+
+/// The key one connection's own bucket uses; a connection has exactly one.
+const SELF_KEY: &str = "connection";
 
 /// Login backoff parameters (SEC-5).
 ///

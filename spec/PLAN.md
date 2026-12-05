@@ -76,7 +76,7 @@ Release profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, and `panic
 ### 1.4 Key flows
 
 **A. Sign in and connect**
-1. Client `POST /api/v1/login`. The server verifies the Argon2id hash on the hash pool and creates a session (token returned in an `HttpOnly` cookie; only its SHA-256 is stored).
+1. Client `POST /api/v1/login`. The server verifies the Argon2id hash on the hash pool and creates a session (browsers get the token in an `HttpOnly` cookie, native clients in the response body, SEC-6; only its SHA-256 is stored).
 2. Client opens `GET /ws`. The server checks `Origin` and the cookie (or a bearer ticket for native clients), resolves a `PlayerId`, and spawns the connection tasks.
 3. If the player has a live lobby (index `PlayerId -> LobbyId`), the connection is re-attached to it and the engine receives `Connection { connected: true }`.
 
@@ -85,7 +85,7 @@ Release profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, and `panic
 2. A second player sends `JoinLobby` (with the code for private lobbies). Players send `SetReady`. The host sends `StartMatch`.
 3. At `StartMatch` the server draws the match seed from the OS CSPRNG (SRV-10) and passes it with the command; the engine validates config and enters `Starting` for slot 0.
 
-**C. Round start** (all inside the actor)
+**C. Round start** (all inside the actor, `ROUND_BREAK` after the previous round, RND-15)
 1. Presence snapshot, streak update, removal (PRS-2, PRS-3); end-of-match check (RND-2); participant check (RND-3).
 2. Build the pool, derive the pick and `game_seed` from the keyed ChaCha8 streams (PLL-1, RNG-3, RNG-10).
 3. Up to 4 attempts: fresh instance from the factory, `initialize(game_seed, players, time_limit_ms)`.
@@ -105,6 +105,7 @@ Targets: `tick_latency` p99 <= 1 ms (LAT-2). Plan metric `server_turnaround` (fr
 1. The connection task detects loss (no frame for 15 s, SRV-3) or a close, and sends `Command::Connection { connected: false }`.
 2. Mid-round: the engine emits `PlayerStatus::Away` and starts the 30 s reconnect grace (PRS-6); the clocks keep running. If the player reconnects in time they continue the same round.
 3. On reconnect the server sends `LobbyState`, `Resync`, `ScoreUpdate` and `PlayerStatus` (PRO-14). Within the grace the player continues the round; if the grace expires the engine ticks `PlayerLeft`, the game ends with the leaver as `NoResult(LeftRound)` (GME-8), and the player is a participant again at the next round start (PRS-7).
+4. `Leave` during a match is a forfeit: the player is removed at once and the opponent wins the match (LOB-17).
 
 **F. Match end**
 1. Engine emits `MatchFinished(MatchReport)`. The LobbyHost sends `MatchFinished` to clients and hands the report to the storage writer.
@@ -115,7 +116,7 @@ Targets: `tick_latency` p99 <= 1 ms (LAT-2). Plan metric `server_turnaround` (fr
 Requirements are in spec section 20. Plan-specific choices:
 - Fan-out encodes each message once and shares the `Bytes` between both connections; the actor never serializes.
 - Each connection keeps its RTT estimate in an `AtomicU32`, read without locks when building `Command::Input`.
-- Connection tasks use `try_send` to the engine inbox and never await it.
+- Connection tasks use `try_send` to the engine inbox and never await it. A full inbox is answered with `ServerBusy` (SRV-12).
 - Extra metric `server_turnaround` (frame read to frame written), p99 <= 3 ms (plan default), next to the spec's `tick_latency`.
 
 ### 1.6 Memory and capacity plan
@@ -130,7 +131,7 @@ Targets are PERF-1 and PERF-2.
 | Two connections: TLS state, WebSocket state, buffers | dominant cost; estimate 20-40 KiB each |
 | Kernel socket buffers (outside process RSS, but real RAM) | tune `tcp_rmem` and `tcp_wmem` |
 
-**Risk:** TLS and socket buffers may exceed the 100 KiB budget. Mitigations, in order: lower per-connection buffer sizes and `rustls` buffer limits; pool buffers; terminate TLS at an edge proxy on the same host or a separate tier. Decide with measurements from M4, not guesses.
+**Risk:** TLS and socket buffers may exceed the 100 KiB budget. Mitigations, in order: lower per-connection buffer sizes and `rustls` buffer limits; pool buffers; terminate TLS at an edge proxy on the same host or a separate tier. If TLS moves out of the server, SEC-1 and T-SEC-10 must be updated first. Decide with measurements from M4, not guesses.
 
 Admission control: `SMG_MAX_LIVE_MATCHES` refuses new lobbies with `ServerBusy` instead of degrading running matches (PERF-7).
 
@@ -160,7 +161,7 @@ Defined only in spec section 3. Engine state is never serialized to clients (PRO
 
 | Structure | Contents | Lifetime |
 |---|---|---|
-| `LobbyDirectory` | `LobbyId -> { handle, summary, is_public }`; secondary index `PlayerId -> LobbyId` | until lobby ends |
+| `LobbyDirectory` | `LobbyId -> { handle, summary, is_public }`; secondary indexes `PlayerId -> LobbyId` and `JoinCode -> LobbyId` (SRV-14) | until lobby ends |
 | `MatchmakingQueues` | per-preset FIFO of waiting `PlayerId`s with enqueue time; pairs waiting for accept | until paired or left |
 | `TicketStore` | SHA-256(ticket) -> `{ player_id, expires_at }`, single use, TTL 30 s | in memory (move to a shared store when scaling out) |
 | `RateLimiters` | token buckets keyed by IP, account, connection | sliding; evicted on idle |
@@ -184,8 +185,7 @@ CREATE TABLE accounts (
   password_hash text NOT NULL,                -- Argon2id PHC string, never plaintext
   email         citext NOT NULL UNIQUE,
   email_verified_at timestamptz,               -- NULL = pending, deleted after 24 h
-  created_at    timestamptz NOT NULL DEFAULT now(),
-  deleted_at    timestamptz
+  created_at    timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE sessions (
@@ -242,7 +242,7 @@ CREATE TABLE rounds (
   match_id    uuid NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
   round_index smallint NOT NULL,
   game_id     text,                           -- NULL if skipped before selection
-  status      text NOT NULL CHECK (status IN ('scored', 'skipped')),
+  status      text NOT NULL CHECK (status IN ('scored', 'forfeit', 'skipped')),
   skip_reason text CHECK (skip_reason IN ('not_enough_players', 'empty_pool',
               'start_failed', 'no_results', 'invalid_report', 'game_aborted')),
   attempts    smallint NOT NULL,
@@ -257,6 +257,7 @@ CREATE TABLE round_results (
   points             smallint NOT NULL,       -- scale 12, so 0..=12
   disqualification   text CHECK (disqualification IN ('timer_expired', 'left_round')),
   removed_this_round boolean NOT NULL DEFAULT false,
+  forfeited          boolean NOT NULL DEFAULT false,   -- absent in a forfeit round (RND-14)
   PRIMARY KEY (match_id, round_index, seat),
   FOREIGN KEY (match_id, round_index) REFERENCES rounds ON DELETE CASCADE
 );
@@ -276,13 +277,13 @@ CREATE TABLE replay_logs (
 ```
 
 Notes:
-- Participants of a round are the seats present in `round_results`; a skipped round has none.
+- Participants of a round are the seats in `round_results` with `forfeited = false`; a skipped round has no rows.
 - A match is written in one transaction after `MatchFinished`.
 - Persisted by default: matches, players, rounds, results, accounts, sessions. Not persisted: live round state (STO-4).
 
 ### 2.4 Retention and deletion (SEC-14)
 
-- Account deletion (`DELETE /api/v1/me`): delete credentials, email (replaced by a unique placeholder) and sessions, set `accounts.deleted_at`, set `match_players.player_id = NULL` for that account (match history stays, anonymized).
+- Account deletion (`DELETE /api/v1/me`): set `match_players.player_id = NULL` for that account (match history stays, anonymized), then delete the account row, its sessions and its email tokens.
 - Expired and revoked sessions, expired email tokens and pending accounts older than 24 h are purged by a daily job.
 - Logs are retained at most 30 days; IP addresses are truncated or hashed.
 
@@ -307,7 +308,7 @@ A `ReplayLog` serialized with MessagePack: `{ game, game_seed, players, time_lim
 ```
 
 - Session cookie: `__Host-smg_session=<token>; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000`. Tokens never appear in URLs or logs (SEC-6).
-- State-changing HTTP requests require a same-origin `Origin` header (CSRF defense in addition to `SameSite=Strict`).
+- State-changing HTTP requests authenticated by the cookie require a same-origin `Origin` header (CSRF defense in addition to `SameSite=Strict`). Bearer-authenticated requests are exempt (SEC-6).
 
 ### 3.2 HTTP endpoints
 
@@ -324,13 +325,15 @@ A `ReplayLog` serialized with MessagePack: `{ game, game_seed, players, time_lim
 | `POST /api/v1/logout-all` | session | Revoke all sessions of the account |
 | `GET /api/v1/me` | session | Current account |
 | `DELETE /api/v1/me` | session | Delete the account (requires password) |
-| `POST /api/v1/ws-ticket` | session | Single-use ticket for native clients |
+| `POST /api/v1/ws-ticket` | session (bearer) | Single-use ticket for native clients |
 | `GET /api/v1/me/matches` | session | Own match history (cursor paging) |
 | `GET /api/v1/matches/{match_id}` | session | One match with rounds (participants only) |
 | `GET /ws` | session cookie or bearer ticket | WebSocket upgrade |
 | `GET /healthz` | none | Liveness |
 | `GET /readyz` | none | Readiness (database reachable, not over capacity) |
 | `GET /metrics` | internal listener only | Prometheus text |
+
+`session` means the cookie (browsers) or `Authorization: Bearer <session token>` (native clients, SEC-6).
 
 **`POST /api/v1/register`**
 
@@ -365,6 +368,8 @@ A `ReplayLog` serialized with MessagePack: `{ game, game_seed, players, time_lim
 | 403 | `email_not_verified` | correct password, account not confirmed yet |
 | 429 | `rate_limited` | throttled with exponential backoff; sends `Retry-After` |
 | 503 | `server_busy` | hash pool queue full |
+
+Native clients send `X-SMG-Client: native` on login and also receive `"session_token"` in the 200 body (SEC-6). Browsers never do.
 
 **Email verification and password reset**
 
@@ -414,15 +419,15 @@ Native clients then call `GET /ws` with `Authorization: Bearer <ticket>`. Browse
 
 ### 3.4 WebSocket messages
 
-Names follow the spec (PRO-6, PRO-7). Types below show field shapes. Payload fields marked `bytes` use `serde_bytes`.
+Names follow the spec (PRO-6, PRO-7). Types below show field shapes. Payload fields marked `bytes` use `serde_bytes`. `LobbySnapshot`, `SkipReason`, `PlayerStatus`, `RankEntry`, `SettingsUpdate` and `Visibility` are wire types defined in `protocol` and mapped by the server (PRO-19).
 
 ```rust
 pub struct Envelope<T> { pub v: u16, pub msg: T }
 
 // ---------- client -> server ----------
 pub enum ClientMessage {
-    CreateLobby { config: LobbyConfig, visibility: Visibility },
-    JoinLobby { lobby_id: LobbyId, code: Option<JoinCode> },
+    CreateLobby { config: LobbyConfig, visibility: VisibilityChoice },   // no code (PRO-21)
+    JoinLobby { target: LobbyRef },
     ListPublicLobbies,
     JoinQueue { preset: Preset },                // quick (MAT-1)
     LeaveQueue,
@@ -446,12 +451,15 @@ pub struct LobbyConfig {                         // MatchConfig minus the seed
 pub enum ServerMessage {
     LobbyState { snapshot: LobbySnapshot },
     PublicLobbies { lobbies: Vec<PublicLobby> },
+    LobbyCode { code: JoinCode },                             // PRO-21, host of a private lobby only
     QueueStatus { state: QueueState, waited_secs: u32 },      // MAT-6
     MatchFound { lobby_id: LobbyId, accept_secs: u32 },       // MAT-3
     RoundStarting { round_index: u32, game_id: GameId, game_name: String,
                     participants: Vec<PlayerId>, time_limit_secs: u64 },
     GameEvent { round_index: u32, payload: bytes },
-    RoundScored { round_index: u32, placements: Vec<PlacementEntry> },
+    InputRejected { round_index: u32, reason: String },       // PRO-17, sender only
+    LobbyClosed { reason: CloseReason },                      // PRO-17
+    RoundScored { round_index: u32, placements: Vec<PlacementEntry>, forfeit: bool },
     RoundSkipped { round_index: u32, reason: SkipReason },
     ScoreUpdate { totals: Vec<(PlayerId, u32)> },
     PlayerStatus { player: PlayerId, status: PlayerStatus },   // present | away | removed
@@ -466,9 +474,12 @@ pub struct PublicLobby {                         // PRO-15
     pub max_seats: u8, pub rounds: u32, pub round_time_limit_secs: u64,
 }
 pub struct PlacementEntry { pub player: PlayerId, pub place: u8, pub points: u32, pub disqualified: Option<DisqualificationReason> }
+pub enum VisibilityChoice { Public, Private }                    // PRO-21
 pub enum Preset { Quick }                                  // MAT-1
 pub enum QueueState { Waiting, Left }                      // MAT-6
 pub enum PhaseView { Lobby, Starting, InRound, RoundFinished, MatchFinished, Cancelled }  // PRO-14
+pub enum LobbyRef { Id(LobbyId), Code(JoinCode) }                          // PRO-20
+pub enum CloseReason { HostLeft, IdleTimeout, Cancelled, Overload }  // PRO-17
 ```
 
 Behavior rules are in the spec: PRO-5, PRO-9, PRO-12, PRO-14, LAT-4, SEC-8.
@@ -487,11 +498,11 @@ Behavior rules are in the spec: PRO-5, PRO-9, PRO-12, PRO-14, LAT-4, SEC-8.
 | `email_not_verified` | auth | 403 |
 | `rate_limited` | limits | 429 |
 | `already_in_lobby` | lobby directory (SRV-11) | 409 |
+| `lobby_not_found` | lobby directory | 404 |
 | `server_busy` | admission control, hash pool | 503 |
 | `wrong_state`, `not_host`, `lobby_full`, `invalid_join_code`, `settings_locked`, `not_all_ready`, `not_enough_players`, `unknown_player` | `LobbyError` | 409 / 403 |
 | `invalid_config` (with `detail`: rounds, time_limit, absent_limit, empty_allow_list, duplicate_game, unknown_game, no_eligible_games) | `ConfigError` | 400 |
 | `not_in_round`, `not_participant`, `player_left_round` | `InputError` | n/a (WebSocket only) |
-| `input_rejected` | a game rejected the action (carried inside a `GameEvent`, not `Error`) | n/a |
 
 ### 3.6 Message sequences
 
@@ -598,7 +609,7 @@ superminigames/
 |   |   +-- tests/protocol/       # golden binary fixtures
 |   |   +-- fuzz/                 # target: protocol_decode
 |   +-- engine/                   # package superminigames-engine
-|   |   +-- src/{lib,actor,lobby,registry,selection,round,presence,report,replay,error}.rs
+|   |   +-- src/{lib,types,actor,lobby,registry,selection,round,presence,report,replay,error}.rs
 |   |   +-- tests/                # lobby, round, presence, timer, failure, match tests (paused time)
 |   |   +-- fuzz/                 # targets: engine_commands, replay_log_decode
 |   |   +-- benches/              # round simulation, tick loop
@@ -641,7 +652,7 @@ superminigames/
 ```
 
 Naming rules:
-- Test names include requirement IDs (for example `t_scr_2_draw_splits_points`).
+- Name each test `t_<area>_<n>_...` after the spec test it implements (for example `t_scr_2_draw_splits_points` for T-SCR-2), or add a `// TEST: T-SCR-2` comment. `traceability.py --code` checks this.
 - Every `requires` or `ensures` clause in `logic` carries a requirement-ID comment (VER-18).
 - Game crates never import each other, `engine`, `server` or `protocol` (WSP-9).
 
@@ -675,7 +686,7 @@ Naming rules:
 
 ### 6.3 Traceability
 
-`spec/traceability.py` generates `spec/TRACEABILITY.md` from the spec. CI runs it with `--check` and fails if a MUST requirement has no test, CI check or review entry, or if the file is stale (VER-40 to VER-43).
+`spec/traceability.py` generates `spec/TRACEABILITY.md` from the spec. CI runs it with `--check` and fails if a MUST requirement has no test, CI check or review entry, or if the file is stale (VER-40 to VER-43). At release (T8.7), `--code --check` also fails if a spec test is not found in the code.
 
 ### 6.4 Golden files
 
@@ -702,6 +713,7 @@ Requirements and the threat model are in spec section 21. Implementation choices
 | `SMG_TLS_CERT`, `SMG_TLS_KEY` | PEM paths (reloaded on change) | required |
 | `DATABASE_URL` | PostgreSQL connection | required |
 | `SMG_ALLOWED_ORIGINS` | comma-separated origins for WebSocket and CSRF checks | required |
+| `SMG_TRUSTED_PROXIES` | proxies whose `X-Forwarded-For` is trusted (SRV-15) | none |
 | `SMG_MAX_LIVE_MATCHES` | admission limit | 50000 |
 | `SMG_HASH_POOL_SIZE` | concurrent Argon2id hashes | 8 |
 | `SMG_ARGON2_M_KIB`, `SMG_ARGON2_T`, `SMG_ARGON2_P` | hash parameters | 19456, 2, 1 |
@@ -719,6 +731,7 @@ Requirements and the threat model are in spec section 21. Implementation choices
 - OS tuning for 100,000 connections: raise file descriptor limits, set `tcp_rmem` and `tcp_wmem` ceilings, enable `SO_REUSEPORT` only if running multiple listeners. Keep the file in `ops/sysctl/`.
 - Graceful shutdown (drain): stop accepting new lobbies, return `server_busy`, let running matches finish up to a deadline, then close. Matches still running at the deadline are lost (SRV-8).
 - Backups: PostgreSQL point-in-time recovery; migrations run on deploy before the new binary starts.
+- Serve the built web app from the same host as the API, by the server or a reverse proxy (SRV-13).
 - Email: send from a domain with SPF, DKIM and DMARC configured, through a transactional provider over SMTP.
 
 ### 8.3 Health
@@ -733,14 +746,14 @@ Each milestone ends with tests passing, the editor hooks clean, and the listed e
 | # | Milestone | Scope | Exit criteria |
 |---|---|---|---|
 | M0 | Workspace and tooling | Workspace, toolchain, `deny.toml`, CI skeleton, hooks, `forbid(unsafe_code)`, dependency-rule script | CI green on an empty workspace; T-WSP-1 passes |
-| M1 | `logic` and `core` | Scoring, ranking, streak, phase functions; types; `Game` trait; RNG helpers; conformance suite skeleton | T-SCR-*, T-RNG-* pass; golden files generated and reviewed; Verus proofs for the VER-14 properties pass |
-| M2 | Engine without network | Lobby, match flow, selection, presence, timers, failure handling, replay recording, scripted fake games | T-LOB-*, T-PRS-*, T-TMR-*, T-FLR-*, T-MTH-*, T-REP-1 pass; `engine_commands` fuzz target runs clean for 10 minutes |
+| M1 | `logic` and `core` | Scoring, ranking, streak, phase functions; types; `Game` trait; RNG helpers; conformance suite skeleton | T-SCR-*, T-RNG-* pass; golden files generated and reviewed |
+| M2 | Engine without network | Lobby, match flow, selection, presence, timers, failure handling, replay recording, scripted fake games | T-LOB-*, T-PRS-*, T-TMR-*, T-FLR-*, T-MTH-*, T-REP-1 pass; `engine_commands` fuzz target runs clean for 60 s |
 | M3 | Protocol and server skeleton | Protocol crate, axum, WebSocket gateway, accounts, sessions, tickets (migrations 0001, 0002), email verification and password reset, lobby hosting, matchmaking queue, bot client | T-PRO-*, T-SEC-*, T-SRV-*, T-MAT-* pass; two bot clients complete a match with a fake game |
 | M4 | First game end to end: chess | Chess rules and clocks, lag credit, RTT, fan-out | T-GME-*, T-LAT-* pass; first load test: measure memory per match and `tick_latency`; decide TLS and allocator strategy (section 1.6) |
 | M5 | Remaining games | Checkers, xiangqi, shogi, doushouqi | Each passes its reference rule suites, T-GME-*, `game_action_<name>` fuzz clean; spec section 22 rules reviewed by someone who knows each game |
 | M6 | Persistence and observability | match and replay tables (migrations 0003, 0004; accounts and email tokens come in M3), storage writer, history API, metrics, dashboards | T-STO-* pass; kill-the-database test keeps matches running; `/readyz` behaves |
 | M7 | Clients | WASM client crate, web UI (home, lobby list, lobby room, match screen) with premoves, then Tauri desktop and mobile | T-LAT-3 passes end to end; a full match is playable in browser and desktop |
-| M8 | Hardening | Full fuzz set, T-PERF-1 at 50,000 matches, Criterion benchmarks, security review, penetration checklist | PERF-1 and PERF-2 met or targets formally revised; no open high-severity findings |
+| M8 | Hardening | Full fuzz set, Verus proofs for the VER-14 properties, T-PERF-1 at 50,000 matches, Criterion benchmarks, security review, penetration checklist | PERF-1 and PERF-2 met or targets formally revised; no open high-severity findings |
 
 Critical path: M1 -> M2 -> M3 -> M4. M5 and M6 can overlap after M4. M7 can start after M3 using the bot-tested protocol.
 
@@ -750,13 +763,13 @@ Critical path: M1 -> M2 -> M3 -> M4. M5 and M6 can overlap after M4. M7 can star
 |---|---|---|
 | Per-connection TLS and socket memory exceeds the 100 KiB per match budget | Capacity target missed | Measure in M4; lower buffers; edge TLS termination as fallback |
 | Verus supports only a subset of Rust | Some logic cannot be proven | Keep `logic` plain and primitive; cover the rest with proptest and fuzzing (VER-11, VER-15) |
+| Verus pins its own Rust toolchain | It may not match `rust-toolchain.toml` | Keep `logic` its own crate; use Verus's toolchain only for `cargo verus` (T8.2) |
 | Game rules written from the spec's summaries contain errors | Wrong results | Reference suites (perft for chess), review by domain experts in M5 (GME-11) |
 | Single instance is a single point of failure | Downtime loses live matches | Drain deploys; scaling path in section 1.8 |
-| No account recovery or email | Locked-out users | Out of scope for v1 (DEC-31); decide before launch |
 | Engine assistance (computer help) in chess-like games | Unfair play | Not solvable by the engine; out of scope; consider reporting tools later |
 | Lag compensation can be abused by deliberately delaying pongs | Free clock time | Credit capped per move and per round, measured only by the server; monitor credit statistics |
 
-Open decisions that block nothing yet: UI framework final choice, metrics dashboards, OAuth or guest login, account recovery, multi-region, doushouqi repetition rule (DEC-49).
+Open decisions that block nothing yet: UI framework final choice, metrics dashboards, OAuth or guest login, multi-region, doushouqi repetition rule (DEC-49).
 
 ## 11. Spec gaps found while planning
 

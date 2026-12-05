@@ -1,12 +1,15 @@
-//! Server to client messages (PRO-7, PRO-9, PRO-14, PRO-15, PRO-17, PRO-19).
+//! Server to client messages (PRO-7, PRO-9, PRO-14, PRO-15, PRO-17, PRO-19,
+//! PRO-21).
 //!
 //! These are projections of engine state, not engine state itself: the seed, the
-//! RNG state and replay logs never appear here (PRO-4, SRV-10), and a join code
-//! appears only where a player already proved they may see it (PRO-15).
+//! RNG state and replay logs never appear here (PRO-4, SRV-10). The only message
+//! that carries a join code is `LobbyCode`, which reaches nothing but the host of
+//! a private lobby (PRO-21); the snapshot and the public list never carry one
+//! (PRO-15, PRO-19).
 
 use serde::{Deserialize, Serialize};
 use superminigames_core::game::Payload;
-use superminigames_core::ids::{GameId, LobbyId, Player, PlayerId};
+use superminigames_core::ids::{GameId, JoinCode, LobbyId, Player, PlayerId};
 
 use crate::client_msg::LobbyConfig;
 
@@ -190,6 +193,15 @@ pub enum ServerMessage {
     PublicLobbies {
         /// Open public lobbies; private ones are never listed (SRV-5).
         lobbies: Vec<PublicLobby>,
+    },
+    /// The host's code for a private lobby (PRO-7, PRO-21).
+    ///
+    /// The host is the only player this reaches, right after the lobby was
+    /// created or made private and again on every re-attach (PRO-21). Every
+    /// other message stays code-free (PRO-15, PRO-19).
+    LobbyCode {
+        /// What `JoinLobby` takes as `LobbyRef::Code` (PRO-20, SRV-14).
+        code: JoinCode,
     },
     /// The player's queue position (PRO-7, MAT-6).
     QueueStatus {

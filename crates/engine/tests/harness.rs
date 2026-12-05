@@ -206,7 +206,7 @@ fn t_harness_scripted_failures_drive_retry_and_abort() {
 
 #[test]
 fn t_harness_scripted_results_cover_provisional_and_invalid_reports() {
-    // REQ: GAM-7, RND-9, T-SCR-10
+    // REQ: GAM-7, RND-9
     let players = [player(1), player(2)];
 
     // A provisional `Scored` result for unfinished players (GAM-7).

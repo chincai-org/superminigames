@@ -13,14 +13,16 @@ use std::time::Duration;
 use superminigames_core::config::{GameFilterMode, MatchConfig, SettingsUpdate};
 use superminigames_core::error::ConfigError;
 use superminigames_core::game::{Game, GameAction};
-use superminigames_core::ids::{LobbyId, MatchId, Player, Visibility};
+use superminigames_core::ids::{LobbyId, MatchId, Player, PlayerId, Visibility};
 use superminigames_engine::actor::{
     Command, EngineEvent, EngineInit, EngineOptions, INBOX_CAPACITY, spawn_engine,
     spawn_engine_with_event_capacity,
 };
 use superminigames_engine::error::{EngineError, InputError, LobbyError};
 use superminigames_engine::lobby::LOBBY_IDLE_TIMEOUT;
+use superminigames_engine::presence::RECONNECT_GRACE;
 use superminigames_engine::registry::GameRegistry;
+use superminigames_engine::report::PlayerStatus;
 use superminigames_logic::phase::Phase;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -269,7 +271,7 @@ async fn t_arc_5_invalid_transition_is_a_typed_error() {
 
 #[tokio::test(start_paused = true)]
 async fn t_arc_10_full_event_channel_stops_the_actor() {
-    // REQ: ARC-8, ARC-10, T-ARC-1
+    // REQ: ARC-8, ARC-10
     let mut handle = spawn_engine_with_event_capacity(init(config()), 1).expect("spawn");
     let mut events = handle.subscribe();
     let guest = lobby_player(2);
@@ -342,7 +344,7 @@ async fn run_scenario() -> Vec<EngineEvent> {
 
 #[tokio::test(start_paused = true)]
 async fn t_arc_7_tracing_does_not_change_the_events() {
-    // REQ: ARC-7, T-ARC-4
+    // REQ: ARC-7
     let dispatch = Dispatch::new(NoSubscriber::new());
     let guard = set_default(&dispatch);
     let with_subscriber = run_scenario().await;
@@ -394,5 +396,236 @@ async fn t_arc_2_an_invalid_config_is_rejected_at_spawn() {
     assert_eq!(
         error,
         Some(LobbyError::Config(ConfigError::RoundsOutOfRange))
+    );
+}
+
+/// Polls a future exactly once, with a waker that discards the wake-up.
+///
+/// The T-SRV-9 test has to observe the inbox while the actor task has still
+/// never run, which is only possible if polling a future does not yield to the
+/// runtime; `Waker::noop` makes the discarded wake-up explicit.
+fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    use std::task::{Context, Poll, Waker};
+
+    let mut context = Context::from_waker(Waker::noop());
+    match future.poll(&mut context) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_srv_9_a_full_inbox_is_busy_and_is_never_dropped_silently() {
+    // REQ: SRV-12, T-SRV-9
+    // SRV-12: a command that cannot be enqueued must be answered `ServerBusy`,
+    // never dropped. The engine's half of that is `EngineHandle::try_send`: it
+    // refuses a full inbox instead of waiting for capacity (which would stall
+    // the connection), and it still returns the command's own result when the
+    // command *is* enqueued.
+    //
+    // Inbox depth 1, and the actor task is never polled between the two
+    // `try_send` calls (no `.await` in between), so the second one meets a full
+    // inbox deterministically instead of by racing the actor.
+    let mut handle = spawn_engine(EngineInit {
+        options: EngineOptions {
+            record_replays: false,
+            inbox_capacity: 1,
+        },
+        ..init(config())
+    })
+    .expect("a valid config spawns");
+    let mut events = handle.subscribe();
+
+    let mut first = Box::pin(handle.try_send(Command::SetReady {
+        player: player(1),
+        ready: true,
+    }));
+    assert_eq!(
+        poll_once(first.as_mut()),
+        None,
+        "the first command is enqueued and waits for the actor's answer"
+    );
+
+    let mut second = Box::pin(handle.try_send(join_guest(3)));
+    assert_eq!(
+        poll_once(second.as_mut()),
+        Some(Err(EngineError::Busy)),
+        "SRV-12: a full inbox answers Busy without waiting for capacity"
+    );
+
+    // SRV-12 "not dropped silently": the command that *was* accepted still runs
+    // and answers, and the refused one never reached the actor, so the lobby
+    // still has its single seat.
+    assert_eq!(first.await, Ok(()), "the enqueued command is not dropped");
+    let _ = drain(&mut events);
+    assert_eq!(
+        handle
+            .send(Command::SetReady {
+                player: player(3),
+                ready: true,
+            })
+            .await,
+        Err(EngineError::Lobby(LobbyError::UnknownPlayer)),
+        "the refused join was never applied"
+    );
+
+    // The enqueue step is the only difference from `send`: a command that is
+    // enqueued answers with its own semantic error, not `Busy`.
+    assert_eq!(
+        handle
+            .try_send(Command::SetReady {
+                player: player(2),
+                ready: true,
+            })
+            .await,
+        Err(EngineError::Lobby(LobbyError::UnknownPlayer)),
+        "an enqueued command's own typed error is unchanged"
+    );
+}
+
+/// The next published event, waiting on the paused clock so a missing event
+/// fails the test instead of hanging it (TMR-2).
+async fn next_event(events: &mut mpsc::Receiver<EngineEvent>) -> EngineEvent {
+    tokio::time::timeout(RECONNECT_GRACE, events.recv())
+        .await
+        .expect("the actor publishes before the grace elapses once more")
+        .expect("the event channel stays open")
+}
+
+/// Waits for a `RoundStarting` and returns its slot and participants (section
+/// 5's start is otherwise silent). The lobby commands' own snapshots are
+/// allowed before it and anything else fails the test.
+async fn round_starting(events: &mut mpsc::Receiver<EngineEvent>) -> (u32, Vec<PlayerId>) {
+    loop {
+        for event in drain(events) {
+            match event {
+                EngineEvent::RoundStarting {
+                    round_index,
+                    participants,
+                    ..
+                } => return (round_index, participants),
+                // The lobby commands' snapshots and the `Starting` phase of the
+                // start sequence, which section 12.1 publishes on the way in.
+                EngineEvent::LobbyChanged(_) | EngineEvent::PhaseChanged(Phase::Starting) => {}
+                other => panic!("expected the lobby or starting phase, got {other:?}"),
+            }
+        }
+        let _ = next_event(events).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_pro_6_a_grace_expiry_publishes_round_disqualified() {
+    // TEST: T-PRO-6
+    // REQ: PRS-6, PRS-7, PRO-14
+    // PRO-14 needs `Resync { is_participant }` to be false for a player who left
+    // the round, and PRS-6/PRS-7 make that "the reconnect grace expired". The
+    // engine's only carrier of it is `RoundDisqualified`, so this test pins the
+    // event down: one per expired player, none for a reconnect inside the grace
+    // (T-PRS-8), and no presence change (PRS-8).
+    let (handle, mut events) = started();
+    let host = player(1);
+    let guest = player(2);
+
+    handle.send(join_guest(2)).await.expect("join");
+    for id in [host, guest] {
+        handle
+            .send(Command::SetReady {
+                player: id,
+                ready: true,
+            })
+            .await
+            .expect("ready");
+    }
+    handle
+        .send(Command::StartMatch {
+            player: host,
+            seed: 3,
+        })
+        .await
+        .expect("start");
+    let (round_index, participants) = round_starting(&mut events).await;
+    assert_eq!(round_index, 0, "the first slot runs");
+    assert_eq!(participants.len(), 2, "both seats are in the round (RND-3)");
+    assert!(
+        participants.contains(&host) && participants.contains(&guest),
+        "PRO-18: the order is the first mover's, so both are checked by seat"
+    );
+    let _ = drain(&mut events);
+
+    // A disconnect inside the grace reports presence and nothing else.
+    handle
+        .send(Command::Connection {
+            player: guest,
+            connected: false,
+        })
+        .await
+        .expect("the guest goes away");
+    assert_eq!(
+        drain(&mut events),
+        vec![EngineEvent::PlayerStatus {
+            player: guest,
+            status: PlayerStatus::Away,
+        }],
+        "PRS-6: a disconnect starts the grace and only reports presence"
+    );
+
+    tokio::time::advance(RECONNECT_GRACE / 3).await;
+    handle
+        .send(Command::Connection {
+            player: guest,
+            connected: true,
+        })
+        .await
+        .expect("the guest returns");
+    assert_eq!(
+        drain(&mut events),
+        vec![EngineEvent::PlayerStatus {
+            player: guest,
+            status: PlayerStatus::Present,
+        }],
+        "T-PRS-8: a reconnect inside the grace leaves the round alone"
+    );
+
+    // This time the guest does not return.
+    handle
+        .send(Command::Connection {
+            player: guest,
+            connected: false,
+        })
+        .await
+        .expect("the guest goes away for good");
+    assert_eq!(
+        drain(&mut events),
+        vec![EngineEvent::PlayerStatus {
+            player: guest,
+            status: PlayerStatus::Away,
+        }],
+        "the grace restarts at the second disconnect (PRS-6)"
+    );
+
+    tokio::time::advance(RECONNECT_GRACE).await;
+    let event = next_event(&mut events).await;
+    assert_eq!(
+        event,
+        EngineEvent::RoundDisqualified {
+            round_index: 0,
+            player: guest,
+        },
+        "PRS-7: the expired participant left this round"
+    );
+    assert_eq!(
+        drain(&mut events),
+        Vec::new(),
+        "PRS-6: one event per expired player, and no presence change (PRS-8)"
+    );
+
+    // The list only ever grows, so a second expiry is not reported again.
+    tokio::time::advance(RECONNECT_GRACE / 30).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        drain(&mut events),
+        Vec::new(),
+        "an already disqualified player is not reported twice"
     );
 }

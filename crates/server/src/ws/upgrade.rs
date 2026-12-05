@@ -12,9 +12,17 @@
 //! ticket, never in a URL), PRO-10 and PERF-6 (the read and message bounds are
 //! installed on the socket), SRV-7 (the outbound queue is created bounded),
 //! SRV-11 (attach failures are answered before the handshake completes).
+//!
+//! The registration made before the handshake is released by all three exits the
+//! host's detach has to cover: the awaited call at the end of
+//! [`connection::serve`], the `DetachOnDrop` guard if that task unwinds, and
+//! `failed_upgrade` when axum's own upgrade task never reaches the socket
+//! callback at all.
 
-use axum::extract::State;
+use std::net::SocketAddr;
+
 use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Uri};
 use axum::response::Response;
 use tokio::time::Instant;
@@ -27,7 +35,7 @@ use crate::http::error::ApiError;
 use crate::http::{AppState, auth};
 use crate::ws::codec;
 use crate::ws::connection;
-use crate::ws::host::{OUTBOUND_CAPACITY, Outbound};
+use crate::ws::host::{ConnectionId, OUTBOUND_CAPACITY, Outbound};
 
 /// `GET /ws` (PLAN 3.2, PLAN 3.3).
 ///
@@ -38,17 +46,36 @@ use crate::ws::host::{OUTBOUND_CAPACITY, Outbound};
 /// unproven credential, not a rate limit: the store drops it on redeem (SEC-9).
 pub async fn upgrade(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     reject_url_credentials(&uri)?;
+
+    // SEC-9: the per-IP connection cap is spent before the credential is even
+    // looked up, so an address that is over its limit cannot spend the ticket
+    // store, the hash pool or a single engine command (SRV-11). The slot is
+    // released by `Drop` inside the upgraded task, which is the one exit every
+    // path shares, including a transport error.
+    let slot = state
+        .connections
+        .admit(peer.ip(), state.config.max_connections_per_ip)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::RateLimited,
+                "too many connections from this address",
+            )
+        })?;
     let player = identify(&state, &headers).await?;
 
     // SRV-7: the queue is created here, before the host ever sees a handle, so
     // there is no way for a host to register a connection nobody drains and no
     // way for one to be unbounded. The receiver stays in this task's future.
     let (outbound, queue, slow) = Outbound::bounded(OUTBOUND_CAPACITY);
+    // SEC-9, SRV-3: the tag is copied out before the host takes the handle, so
+    // the socket loop can name the connection it must release on exit.
+    let connection = outbound.id();
 
     // SRV-11: the attach happens before the handshake completes, so its failure
     // is an HTTP status the client can read instead of a socket that opens and
@@ -74,9 +101,82 @@ pub async fn upgrade(
         // not have.
         .protocols([codec::SUBPROTOCOL]);
 
+    // SRV-3, SRV-11: axum spawns its own task for the handshake, and a client
+    // that completes the request and then drops TCP/TLS before the 101 makes
+    // that task return without ever running the callback below. The attach has
+    // already registered the queue and told the engine the player is present, so
+    // this callback is the only place that can give the registration back.
+    let failed = state.clone();
+    let upgrade = upgrade.on_failed_upgrade(move |error| {
+        tracing::warn!(
+            player = ?player,
+            connection = ?connection,
+            %error,
+            "the websocket handshake failed after the attach"
+        );
+        failed_upgrade(failed, player, connection);
+    });
+
     Ok(upgrade.on_upgrade(move |socket| async move {
-        connection::serve(state, player, queue, slow, socket).await;
+        // SEC-9: holding the slot for the life of the socket is what makes the
+        // count a count of live connections rather than of handshakes.
+        let _slot = slot;
+        // SRV-3: armed here, disarmed after the awaited detach, so a panic or an
+        // abort of this task still releases the registration exactly once.
+        let release = DetachOnDrop {
+            state: state.clone(),
+            player,
+            connection,
+            armed: true,
+        };
+        connection::serve(state, player, peer, connection, queue, slow, socket).await;
+        release.disarm();
     }))
+}
+
+/// Releases a registration whose socket never finished (SRV-3, SRV-11).
+///
+/// The detach is spawned rather than awaited: it runs in axum's upgrade task or
+/// in the unwinding task's `Drop`, neither of which may block on the engine
+/// (SRV-7, SRV-12), and the host does not need its answer.
+fn failed_upgrade(state: AppState, player: PlayerId, connection: ConnectionId) {
+    tokio::spawn(async move {
+        state.host.detach(player, connection).await;
+    });
+}
+
+/// Releases the connection's registration if the serving task is dropped without
+/// reaching the awaited detach (SRV-3).
+///
+/// [`connection::serve`] detaches normally on every return path, so the guard is
+/// armed only as a backstop: a panic inside the task or an abort of the spawned
+/// future would otherwise leave the player registered forever (the queue entry,
+/// the engine's `connected: true` and one SEC-9 per-account slot).
+struct DetachOnDrop {
+    state: AppState,
+    player: PlayerId,
+    connection: ConnectionId,
+    armed: bool,
+}
+
+impl DetachOnDrop {
+    /// Marks the registration as released, so the drop below does nothing.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DetachOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            tracing::warn!(
+                player = ?self.player,
+                connection = ?self.connection,
+                "the connection task ended without detaching"
+            );
+            failed_upgrade(self.state.clone(), self.player, self.connection);
+        }
+    }
 }
 
 /// Refuse a credential that arrived in the query string (SEC-7, SEC-14).

@@ -68,4 +68,12 @@ pub enum EngineError {
     /// An in-round game command was rejected (section 8).
     #[error(transparent)]
     Input(#[from] InputError),
+    /// The inbox is full, so the command was not enqueued (SRV-12, T-SRV-9).
+    ///
+    /// This is the one answer that is not the command's own result: it comes
+    /// from the *enqueue* step of [`crate::actor::EngineHandle::try_send`], not
+    /// from the actor. The server maps it to `ErrorCode::ServerBusy` and never
+    /// reports it as a game or lobby error.
+    #[error("the engine inbox is full")]
+    Busy,
 }

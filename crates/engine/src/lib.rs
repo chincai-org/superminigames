@@ -15,6 +15,7 @@ pub mod replay;
 pub mod report;
 pub mod round;
 pub mod selection;
+pub mod types;
 
 pub use actor::{Command, EngineEvent, EngineHandle, EngineInit, EngineOptions, spawn_engine};
 // TYP-1: the engine's phase type is the `logic` one, re-exported here.

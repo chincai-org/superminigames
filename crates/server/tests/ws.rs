@@ -5,8 +5,8 @@
 //! what a client gets. The lobby layer itself is a fake on purpose: T3.4 owns the
 //! seam, T3.5 fills it in.
 //!
-//! REQ: SEC-6, SEC-7, SEC-9, SRV-1, SRV-3, SRV-6, SRV-7, SRV-11, LAT-6, LAT-7,
-//! TMR-11
+//! REQ: SEC-6, SEC-7, SEC-9, SRV-1, SRV-3, SRV-6, SRV-7, SRV-11, SRV-12,
+//! LAT-6, LAT-7, TMR-11
 
 mod support;
 
@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use superminigames_core::ids::PlayerId;
 use superminigames_engine::round::LAG_CAP_MS;
-use superminigames_protocol::version::MAX_MESSAGE_BYTES;
-use superminigames_protocol::{ClientMessage, ErrorCode, ServerMessage};
+use superminigames_protocol::version::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
+use superminigames_protocol::{ClientMessage, Envelope, ErrorCode, ServerMessage, encode_client};
 use superminigames_server::auth::password::normalize_password;
 use superminigames_server::auth::session::SESSION_COOKIE;
 use superminigames_server::config::Config;
@@ -32,7 +32,7 @@ use superminigames_server::http::auth::lock;
 use superminigames_server::http::error::ApiError;
 use superminigames_server::storage::NewAccount;
 use superminigames_server::ws::host::{
-    AttachError, Frame, HostFuture, LobbyHost, OUTBOUND_CAPACITY, Outbound,
+    AttachError, ConnectionId, Frame, HostFuture, LobbyHost, OUTBOUND_CAPACITY, Outbound,
 };
 use superminigames_server::ws::rtt::RttEwma;
 
@@ -54,15 +54,17 @@ const PASSWORD: &str = "correct horse battery staple";
 
 /// A [`LobbyHost`] that records what the gateway hands it (T3.4).
 ///
-/// It answers OK to every dispatch and, when asked, refuses every attach, which
-/// is the whole vocabulary a connection uses.
+/// It answers OK to every dispatch and, when asked, refuses every attach or
+/// every dispatch, which is the whole vocabulary a connection uses.
 #[derive(Default)]
 struct RecordingHost {
     outbound: Mutex<BTreeMap<PlayerId, Outbound>>,
-    attached: Mutex<Vec<PlayerId>>,
-    detached: Mutex<Vec<PlayerId>>,
+    attached: Mutex<Vec<(PlayerId, ConnectionId)>>,
+    detached: Mutex<Vec<(PlayerId, ConnectionId)>>,
     dispatched: Mutex<Vec<(PlayerId, ClientMessage, u32)>>,
     refuse: Option<AttachError>,
+    /// The error every dispatch answers with, when a test sets one (SRV-12).
+    refuse_dispatch: Option<ApiError>,
 }
 
 impl RecordingHost {
@@ -79,11 +81,38 @@ impl RecordingHost {
         }
     }
 
+    /// A host that accepts every attach and refuses every dispatch with
+    /// `error`, which is what a full engine inbox looks like at this seam
+    /// (SRV-12).
+    fn refusing_dispatch(error: ApiError) -> Self {
+        Self {
+            refuse_dispatch: Some(error),
+            ..Self::default()
+        }
+    }
+
     fn attached(&self) -> Vec<PlayerId> {
+        lock(&self.attached)
+            .iter()
+            .map(|(player, _)| *player)
+            .collect()
+    }
+
+    /// The players whose connection closed, in order (SRV-3).
+    fn detached(&self) -> Vec<PlayerId> {
+        lock(&self.detached)
+            .iter()
+            .map(|(player, _)| *player)
+            .collect()
+    }
+
+    /// The `(player, connection)` pairs the gateway registered (SRV-11, SEC-9).
+    fn attached_connections(&self) -> Vec<(PlayerId, ConnectionId)> {
         lock(&self.attached).clone()
     }
 
-    fn detached(&self) -> Vec<PlayerId> {
+    /// The `(player, connection)` pairs the gateway released (SRV-3).
+    fn detached_connections(&self) -> Vec<(PlayerId, ConnectionId)> {
         lock(&self.detached).clone()
     }
 
@@ -110,14 +139,21 @@ impl LobbyHost for RecordingHost {
         if let Some(error) = self.refuse.clone() {
             return Box::pin(async move { Err(error) });
         }
-        lock(&self.outbound).insert(player, outbound);
-        lock(&self.attached).push(player);
+        lock(&self.outbound).insert(player, outbound.clone());
+        lock(&self.attached).push((player, outbound.id()));
         Box::pin(async { Ok(()) })
     }
 
-    fn detach(&self, player: PlayerId) -> HostFuture<'_, ()> {
-        lock(&self.outbound).remove(&player);
-        lock(&self.detached).push(player);
+    fn detach(&self, player: PlayerId, connection: ConnectionId) -> HostFuture<'_, ()> {
+        // Only the socket that closed is released: an account may hold several
+        // (SEC-9), and dropping a sibling's queue would close a live connection.
+        let mut held = lock(&self.outbound);
+        let same = held.get(&player).map(Outbound::id) == Some(connection);
+        if same {
+            held.remove(&player);
+        }
+        drop(held);
+        lock(&self.detached).push((player, connection));
         Box::pin(async {})
     }
 
@@ -128,6 +164,9 @@ impl LobbyHost for RecordingHost {
         lag_credit_ms: u32,
     ) -> HostFuture<'_, Result<(), ApiError>> {
         lock(&self.dispatched).push((player, message, lag_credit_ms));
+        if let Some(error) = self.refuse_dispatch.clone() {
+            return Box::pin(async move { Err(error) });
+        }
         Box::pin(async { Ok(()) })
     }
 }
@@ -483,6 +522,16 @@ async fn t_srv_1_silence_ends_the_connection() {
         vec![PlayerId(account)],
         "SRV-3: the engine must be told the player is gone"
     );
+    // SRV-3, SRV-11: the release names the very connection the attach registered,
+    // which is what lets a multi-connection account close one socket and keep the
+    // others; a player-only detach would silently release whichever queue was
+    // last registered (SEC-9).
+    let attached = host.attached_connections();
+    assert_eq!(
+        host.detached_connections(),
+        attached,
+        "SRV-3: the detach reports the connection the attach registered"
+    );
     assert_eq!(host.attached(), vec![PlayerId(account)]);
     server.shutdown().await;
 }
@@ -560,6 +609,91 @@ fn close_payload_of(payload: &[u8]) -> (u16, String) {
     assert!(payload.len() >= 2, "a close frame carries a code");
     let code = u16::from_be_bytes([payload[0], payload[1]]);
     (code, String::from_utf8_lossy(&payload[2..]).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// PRO-2: a wrong version is answered, then closed
+// ---------------------------------------------------------------------------
+
+/// T-PRO-2 (PRO-2, PRO-8): a frame whose `v` is not `PROTOCOL_VERSION` is
+/// answered with exactly one `ProtocolMismatch` and then closed with
+/// `PROTOCOL`, so a client cannot keep talking on a version this build does not
+/// speak.
+///
+/// The frame is written by the protocol crate's own encoder from an
+/// [`Envelope`] whose version field is public, so the only thing that differs
+/// from a frame this build sends is that one number: no hand-patched bytes.
+#[tokio::test]
+async fn t_pro_2_a_wrong_version_is_answered_then_closed() {
+    // TEST: T-PRO-2
+    // REQ: PRO-2, PRO-8
+    let config = config_from_env();
+    let host = Arc::new(RecordingHost::accepting());
+    let server =
+        TestServer::start_with_host(&config, Arc::clone(&host) as Arc<dyn LobbyHost>).await;
+
+    let account = Uuid::new_v4();
+    let mut socket =
+        SilentSocket::connect(server.tls_addr, "/ws", &[bearer(&ticket(&server, account))])
+            .await
+            .expect("the upgrade succeeds");
+
+    let frame = encode_client(&Envelope {
+        v: PROTOCOL_VERSION + 1,
+        msg: ClientMessage::ListPublicLobbies,
+    })
+    .expect("a client frame encodes");
+    socket
+        .write_binary(&frame)
+        .await
+        .expect("the frame reaches the server");
+
+    // PRO-8: the structured answer names the rule in its `code`. Only pings can
+    // arrive before it, because this client never speaks first again (SRV-3).
+    let answer = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.read_frame())
+            .await
+            .expect("the server answers a wrong version")
+            .expect("the frame stream stays readable");
+        let Some((opcode, payload)) = frame else {
+            panic!("PRO-2: the server must answer before it closes")
+        };
+        match opcode {
+            // Ping: this client stays silent on purpose (SRV-3).
+            0x9 => {}
+            0x2 => {
+                break superminigames_protocol::decode_server(&payload)
+                    .expect("a server envelope")
+                    .msg;
+            }
+            0x8 => panic!("PRO-2: the server must answer a wrong version before it closes"),
+            other => panic!("unexpected frame opcode {other}"),
+        }
+    };
+    match answer {
+        ServerMessage::Error { code, .. } => assert_eq!(
+            code,
+            ErrorCode::ProtocolMismatch,
+            "PRO-2: a wrong version is a protocol mismatch"
+        ),
+        other => panic!("PRO-2: expected a protocol mismatch error, got {other:?}"),
+    }
+
+    // PRO-2: one answer and then the close. `read_close` ignores pings and
+    // refuses any other frame, so a second data frame fails this assertion
+    // instead of passing unnoticed.
+    let (code, reason, _) = tokio::time::timeout(Duration::from_secs(10), socket.read_close())
+        .await
+        .expect("the server closes a wrong version")
+        .expect("PRO-2: the answer is the last frame before the close")
+        .expect("PRO-2: the server sends a close frame, not a bare TCP end");
+    assert_eq!(code, 1002, "PRO-2: a wrong version closes with PROTOCOL");
+    assert_eq!(reason, "protocol error");
+    assert!(
+        host.dispatched().is_empty(),
+        "PRO-2: a wrong version must not reach the lobby layer"
+    );
+    server.shutdown().await;
 }
 
 /// T-SRV-6 (SRV-6): the identity belongs to the account, so reconnecting
@@ -667,6 +801,74 @@ async fn an_attach_refusal_is_an_http_status() {
     assert_eq!(refusal.status, 503, "body: {}", refusal.body_text());
     assert_eq!(refusal.error_code(), "server_busy");
     assert!(host.attached().is_empty(), "the host refused the seat");
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// SRV-12: a command the engine cannot take is answered, never dropped
+// ---------------------------------------------------------------------------
+
+/// T-SRV-9 (SRV-12): a dispatch the lobby layer refuses because the engine's
+/// inbox is full is answered with exactly one `Error { code: server_busy }`, and
+/// the connection stays open for the next command.
+///
+/// The full inbox itself is proved in `superminigames-engine`, whose
+/// `t_srv_9_a_full_inbox_is_busy_and_is_never_dropped_silently` polls the
+/// handle without yielding, so the second `try_send` meets a full inbox
+/// deterministically. The same state cannot be reached honestly over a live
+/// socket: a connection has at most one command in flight (it reads the answer
+/// before the next frame), so a full inbox would need a second writer racing
+/// this test. What this test pins is the gateway's half of SRV-12 — that the
+/// refusal becomes an answer rather than a dropped command or a closed socket.
+#[tokio::test]
+async fn t_srv_9_a_busy_dispatch_is_answered_and_keeps_the_connection() {
+    // TEST: T-SRV-9
+    // REQ: SRV-12
+    let config = config_from_env();
+    let host = Arc::new(RecordingHost::refusing_dispatch(ApiError::new(
+        ErrorCode::ServerBusy,
+        "the engine inbox is full",
+    )));
+    let server =
+        TestServer::start_with_host(&config, Arc::clone(&host) as Arc<dyn LobbyHost>).await;
+
+    let account = Uuid::new_v4();
+    let mut socket = ws_connect(server.tls_addr, "/ws", &[bearer(&ticket(&server, account))]).await;
+
+    socket
+        .send(client_frame(ClientMessage::ListPublicLobbies))
+        .await
+        .expect("send a command");
+    match next_message(&mut socket, Duration::from_secs(5)).await {
+        ServerMessage::Error { code, message } => {
+            assert_eq!(
+                code,
+                ErrorCode::ServerBusy,
+                "SRV-12: a refused command is answered `ServerBusy`"
+            );
+            assert_eq!(
+                message, "the engine inbox is full",
+                "SRV-12: the answer carries the lobby layer's own message"
+            );
+        }
+        other => panic!("SRV-12: expected a server_busy error, got {other:?}"),
+    }
+    assert_eq!(
+        host.dispatched().len(),
+        1,
+        "SRV-12: the command reached the lobby layer exactly once"
+    );
+
+    // SRV-12 is about that one command, not the connection: the next one is
+    // served, which a pong proves on the very same socket.
+    socket
+        .send(client_frame(ClientMessage::Ping { nonce: 3 }))
+        .await
+        .expect("send a ping");
+    match next_message(&mut socket, Duration::from_secs(5)).await {
+        ServerMessage::Pong { nonce } => assert_eq!(nonce, 3),
+        other => panic!("SRV-12: the connection must stay open, got {other:?}"),
+    }
     server.shutdown().await;
 }
 

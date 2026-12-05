@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
 use tokio::sync::Notify;
@@ -54,6 +55,9 @@ pub enum AttachError {
     /// The lobby handle is gone; the client must reload (LOB-11).
     #[error("the lobby is gone")]
     Gone,
+    /// The account already holds its maximum number of connections (SEC-9).
+    #[error("too many connections for this account")]
+    TooManyConnections,
 }
 
 impl From<AttachError> for ApiError {
@@ -70,6 +74,10 @@ impl From<AttachError> for ApiError {
             AttachError::Gone => {
                 ApiError::new(ErrorCode::LobbyNotFound, "the lobby no longer exists")
             }
+            AttachError::TooManyConnections => ApiError::new(
+                ErrorCode::RateLimited,
+                "too many connections for this account",
+            ),
         }
     }
 }
@@ -137,6 +145,19 @@ impl SlowSignal {
     }
 }
 
+/// Which socket a [`LobbyHost`] is being told about (SRV-2, SRV-3, SEC-9).
+///
+/// An account may hold several connections at once (SEC-9 caps them), so a
+/// `PlayerId` alone cannot name the one that went away: a detach has to release
+/// *that* queue and leave its siblings open. The value is a tag minted with the
+/// queue; nothing decides anything from its magnitude, only from equality with
+/// the tag the connection carries (`ARC-7` is an engine rule about scheduling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionId(u64);
+
+/// The tag source for [`ConnectionId`]; `Relaxed` because the value is a name.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
 /// The bounded, non-blocking outbound half of one connection (SRV-7, ARC-8).
 ///
 /// The host fans a message out by cloning this handle and calling
@@ -147,6 +168,7 @@ impl SlowSignal {
 /// rather than buffered.
 #[derive(Clone, Debug)]
 pub struct Outbound {
+    id: ConnectionId,
     queue: mpsc::Sender<Frame>,
     slow: Arc<SlowSignal>,
 }
@@ -161,10 +183,19 @@ impl Outbound {
         let (queue, receiver) = mpsc::channel(capacity.max(1));
         let slow = Arc::new(SlowSignal::default());
         let outbound = Self {
+            id: ConnectionId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)),
             queue,
             slow: Arc::clone(&slow),
         };
         (outbound, receiver, slow)
+    }
+
+    /// The tag that names this connection in a detach (SRV-2, SRV-3).
+    ///
+    /// Clones share it, so the id a host stored on attach is the id the
+    /// connection reports when it goes away.
+    pub fn id(&self) -> ConnectionId {
+        self.id
     }
 
     /// Hands over one already-encoded frame, or marks the connection slow
@@ -225,12 +256,27 @@ pub trait LobbyHost: Send + Sync + 'static {
         outbound: Outbound,
     ) -> HostFuture<'_, Result<(), AttachError>>;
 
-    /// Unregisters a connection and tells the engine the player left (SRV-3).
+    /// Unregisters `connection` and tells the engine the player left (SRV-3).
     ///
-    /// Called once per connection, on every exit path including a slow-client
-    /// disconnect, so the engine sees `Command::Connection { connected: false }`
-    /// exactly when the transport really is gone.
-    fn detach(&self, player: PlayerId) -> HostFuture<'_, ()>;
+    /// `connection` is what makes the call name one socket: an account may hold
+    /// several (SEC-9), and only the last of them means the player is gone, which
+    /// is how SRV-2 keeps a second tab from looking like a disconnect.
+    ///
+    /// A connection registers in `attach` before the WebSocket handshake
+    /// completes, so three exits have to undo it and exactly one of them runs:
+    ///
+    /// * the awaited call at the end of the connection's serve loop, which is
+    ///   every normal ending — peer close, lost peer, slow client, protocol error,
+    ///   the lobby going away;
+    /// * the `DetachOnDrop` guard in the upgrade task, if that task panics or is
+    ///   aborted before it reaches the call above;
+    /// * the upgrade handler's `on_failed_upgrade` callback, when axum's own
+    ///   handshake task fails and the socket callback never runs at all.
+    ///
+    /// Telling the engine is best effort (SRV-12): a full inbox refuses the
+    /// notification rather than blocking the socket task, and the seat is then
+    /// recovered only by the idle timeout (LOB-16), not immediately.
+    fn detach(&self, player: PlayerId, connection: ConnectionId) -> HostFuture<'_, ()>;
 
     /// Forwards one decoded client message (SRV-6, SRV-12).
     ///
@@ -275,7 +321,7 @@ impl LobbyHost for Unavailable {
         Box::pin(async { Err(AttachError::Busy) })
     }
 
-    fn detach(&self, _player: PlayerId) -> HostFuture<'_, ()> {
+    fn detach(&self, _player: PlayerId, _connection: ConnectionId) -> HostFuture<'_, ()> {
         Box::pin(async {})
     }
 

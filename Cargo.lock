@@ -1891,6 +1891,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "superminigames-botclient"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "rustls",
+ "superminigames-core",
+ "superminigames-protocol",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "superminigames-client"
 version = "0.1.0"
 dependencies = [
@@ -1998,10 +2011,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "superminigames-botclient",
  "superminigames-core",
  "superminigames-engine",
  "superminigames-protocol",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",

@@ -1,0 +1,25 @@
+[package]
+name = "superminigames-botclient"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The tool the card names: a shell-driven bot, distinct from the library package.
+[[bin]]
+name = "smg-botclient"
+path = "src/main.rs"
+
+[dependencies]
+# The wire types, and the `core` types they name in their fields (spec 1.1, the
+# same pair `superminigames-client` takes).
+superminigames-core = { path = "../../crates/core" }
+superminigames-protocol = { path = "../../crates/protocol" }
+
+# The same WebSocket client the server's gateway tests use (T3.7); `futures-util`
+# supplies `SinkExt`/`StreamExt`, which `WebSocketStream` has no inherent form of.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "logging", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+
+thiserror = "2"
