@@ -41,7 +41,14 @@ impl Supervisor {
         }
     }
 
-    /// The configured live-match limit (PERF-7).
+    /// The metric set this supervisor publishes to (OBS-3).
+    ///
+    /// The lobby host records the LAT-2 tick latency, and the supervisor is the
+    /// one place a live server keeps the registry, so the host reaches it here
+    /// instead of taking a second handle.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
     pub fn max_live_matches(&self) -> usize {
         self.max_live_matches
     }

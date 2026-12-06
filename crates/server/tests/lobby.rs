@@ -194,15 +194,17 @@ struct Harness {
     server: TestServer,
     host: Arc<EngineLobbyHost>,
     sink: Arc<RecordingSink>,
+    metrics: Arc<Metrics>,
 }
 
 impl Harness {
     /// Start the server over `pool` with the lobby host `setup` describes.
     async fn start(config: &Config, pool: PgPool, setup: Setup) -> Self {
         let store = PgStore::new(pool.clone());
+        let metrics = Arc::new(Metrics::new());
         let supervisor = Arc::new(Supervisor::new(
             setup.max_live_matches,
-            Arc::new(Metrics::new()),
+            Arc::clone(&metrics),
         ));
         let sink = Arc::new(RecordingSink::default());
         let host = Arc::new(EngineLobbyHost::with_sink(
@@ -227,7 +229,12 @@ impl Harness {
             Arc::clone(&host) as Arc<dyn LobbyHost>,
         )
         .await;
-        Self { server, host, sink }
+        Self {
+            server,
+            host,
+            sink,
+            metrics,
+        }
     }
 
     /// The usual server: one never-finishing fake game and the configured caps.
@@ -690,6 +697,58 @@ async fn t_pro_4_a_private_event_reaches_only_its_player(pool: PgPool) {
         matches!(next_for_host, ServerMessage::Pong { nonce } if nonce == 7),
         "PRO-9: no second game event reached the host, got {next_for_host:?}"
     );
+}
+
+/// T-LAT-5 (LAT-2, OBS-3): a real `GameInput` through the gateway records one
+/// `tick_latency` observation, so the histogram has a call site on the live
+/// input path rather than only in a unit test.
+///
+/// The interval is the actor's own dequeue-to-queued span, but the assertion
+/// only needs the count to move: the value is machine-dependent.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_lat_5_a_game_input_records_tick_latency(pool: PgPool) {
+    // TEST: T-LAT-5
+    // REQ: LAT-2, OBS-3
+    let harness = Harness::new(pool).await;
+    let before = harness.metrics.render();
+    let count_before = histogram_count(&before, "smg_tick_latency_seconds_count");
+
+    let player = harness.account("lat5host").await;
+    let mut host = harness.connect(player).await;
+    let lobby_id = host_lobby(&mut host, 3).await;
+    let guest_player = harness.account("lat5guest").await;
+    let mut guest = harness.connect(guest_player).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    send(
+        &mut host,
+        ClientMessage::GameInput {
+            action: superminigames_core::game::GameAction(vec![MOVE]),
+        },
+    )
+    .await;
+    let _ = next_game_event(&mut guest).await;
+
+    let after = harness.metrics.render();
+    let count_after = histogram_count(&after, "smg_tick_latency_seconds_count");
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "LAT-2: one accepted input records exactly one observation\n{before}\n{after}"
+    );
+}
+
+/// Reads one histogram `_count` sample out of the Prometheus rendering.
+fn histogram_count(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name} is missing from\n{text}"))
 }
 
 // ---------------------------------------------------------------------------

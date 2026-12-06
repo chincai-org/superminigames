@@ -86,8 +86,10 @@ async fn run_async(config: Arc<Config>) -> Result<(), ServerError> {
     let internal_server = axum::serve(internal_listener, internal)
         .with_graceful_shutdown(wait_for_shutdown(shutdown_rx));
 
-    let api_result = api_server.await;
-    let internal_result = internal_server.await;
+    // Both routers must be polled at once: `axum::serve` is a future that only
+    // runs while it is awaited, so awaiting the public one first would leave the
+    // loopback listener accepting connections nobody answers (PLAN 8.3).
+    let (api_result, internal_result) = tokio::join!(api_server, internal_server);
     signal.abort();
     api_result?;
     internal_result?;

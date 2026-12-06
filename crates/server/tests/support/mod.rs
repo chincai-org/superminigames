@@ -10,7 +10,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::serve::ListenerExt;
@@ -209,9 +209,47 @@ async fn wait_for_shutdown(mut receiver: watch::Receiver<bool>) {
 }
 
 /// The test environment's configuration (requires `DATABASE_URL` and `SMG_*`).
+///
+/// A value already exported wins; anything missing is read from the repository
+/// `.env`, the same file `scripts/evidence.sh` exports. Production only calls
+/// [`Config::from_env`], so the fallback changes nothing outside the tests.
 pub fn config_from_env() -> Config {
-    Config::from_env()
+    Config::from_lookup(lookup)
         .expect("the test environment must provide DATABASE_URL and the SMG_* variables")
+}
+
+/// Look up `name` in the process environment, then in the repository `.env`.
+///
+/// [`Config::from_env`] reads only the process environment (PLAN 8.1) and Cargo
+/// never loads `.env`, so without this fallback `cargo test` needs every `SMG_*`
+/// value exported by hand.
+fn lookup(name: &str) -> Option<String> {
+    std::env::var(name).ok().or_else(|| {
+        dot_env()
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    })
+}
+
+/// The `NAME=VALUE` entries of the repository `.env`, parsed once per process.
+///
+/// The file is uncommitted local setup (T3.0) and holds no quoting or escaping,
+/// so a trimmed split on the first `=` is the whole format.
+fn dot_env() -> &'static [(String, String)] {
+    static ENTRIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+            .collect()
+    })
 }
 
 /// Resolve a possibly-relative path against the workspace root.
@@ -233,8 +271,8 @@ pub fn resolve_path(path: &Path) -> PathBuf {
 
 /// Build the same TLS 1.3 server config the process uses (SEC-1).
 pub fn tls_server_config() -> Arc<rustls::ServerConfig> {
-    let cert = PathBuf::from(std::env::var("SMG_TLS_CERT").expect("SMG_TLS_CERT is set"));
-    let key = PathBuf::from(std::env::var("SMG_TLS_KEY").expect("SMG_TLS_KEY is set"));
+    let cert = PathBuf::from(lookup("SMG_TLS_CERT").expect("SMG_TLS_CERT is set"));
+    let key = PathBuf::from(lookup("SMG_TLS_KEY").expect("SMG_TLS_KEY is set"));
     superminigames_server::tls::server_config(&resolve_path(&cert), &resolve_path(&key))
         .expect("build the server TLS config")
 }
@@ -776,7 +814,7 @@ fn find_header_end(raw: &[u8]) -> Option<usize> {
 fn pinned_client_config(
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<rustls::ClientConfig> {
-    let cert_env = PathBuf::from(std::env::var("SMG_TLS_CERT").expect("SMG_TLS_CERT is set"));
+    let cert_env = PathBuf::from(lookup("SMG_TLS_CERT").expect("SMG_TLS_CERT is set"));
     let cert = rustls::pki_types::CertificateDer::from_pem_file(resolve_path(&cert_env))
         .expect("read the pinned test certificate");
     let provider = Arc::new(rustls::crypto::ring::default_provider());

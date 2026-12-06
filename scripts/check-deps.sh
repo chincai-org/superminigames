@@ -124,6 +124,19 @@ ALLOWED_NORMAL = {
         "tokio",
         "thiserror",
     },
+    # T4.4: the load test drives many real bots against a real server child.
+    # It is the client half of a measurement, so it takes the bot tool instead
+    # of reimplementing the TLS and subprotocol rules, and it needs the chess
+    # rules to send moves the engine accepts (a rejected input never reaches
+    # the LAT-2 interval). Nothing here is a runtime dependency of the service.
+    "superminigames-loadtest": {
+        "superminigames-protocol",
+        "superminigames-core",
+        "superminigames-botclient",
+        "superminigames-games-chess",
+        "tokio",
+        "thiserror",
+    },
 }
 
 # spec 1.1: one crate per game, depending on `core` and the RNG crates only.

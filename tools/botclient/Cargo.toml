@@ -20,6 +20,6 @@ superminigames-protocol = { path = "../../crates/protocol" }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "logging", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-std", "io-util"] }
 
 thiserror = "2"

@@ -17,6 +17,9 @@ pub mod round;
 pub mod selection;
 pub mod types;
 
-pub use actor::{Command, EngineEvent, EngineHandle, EngineInit, EngineOptions, spawn_engine};
+pub use actor::{
+    Command, EngineEvent, EngineHandle, EngineInit, EngineOptions, TickObserver, spawn_engine,
+    spawn_engine_observed,
+};
 // TYP-1: the engine's phase type is the `logic` one, re-exported here.
 pub use superminigames_logic::phase::Phase;

@@ -18,7 +18,9 @@ use superminigames_core::config::{MAX_PLAYERS, MatchConfig, SettingsUpdate};
 use superminigames_core::game::{GameEvent, GameFactory};
 use superminigames_core::ids::{JoinCode, LobbyId, MatchId, Player, PlayerId, Visibility};
 use superminigames_engine::Phase as EnginePhase;
-use superminigames_engine::actor::{Command, EngineEvent, EngineInit, EngineOptions, spawn_engine};
+use superminigames_engine::actor::{
+    Command, EngineEvent, EngineInit, EngineOptions, TickObserver, spawn_engine_observed,
+};
 use superminigames_engine::error::{EngineError, InputError, LobbyError};
 use superminigames_engine::registry::GameRegistry;
 use superminigames_engine::report::{
@@ -40,6 +42,7 @@ use uuid::Uuid;
 use crate::http::auth::lock;
 use crate::http::error::ApiError;
 use crate::limits::{LOBBY_CREATE, RateLimiter};
+use crate::metrics::Metrics;
 use crate::storage::PgStore;
 use crate::supervisor::{Admission, Supervisor};
 use crate::ws::host::{AttachError, ConnectionId, Frame, HostFuture, LobbyHost, Outbound};
@@ -50,6 +53,28 @@ use crate::matchmaker::{
     self,
     queue::{Departure, Matchmaker, Pairing, PendingPair},
 };
+
+/// Hands the engine's LAT-2 intervals to the server's metric set (OBS-3).
+///
+/// The engine owns the only place that sees both ends of the interval, so it
+/// reports through this seam and the server keeps one recorder. Recording is a
+/// single atomic histogram update and performs no I/O (LAT-3).
+pub struct MetricsTickObserver {
+    metrics: Arc<Metrics>,
+}
+
+impl MetricsTickObserver {
+    /// Wraps the server's metric set.
+    pub fn new(metrics: Arc<Metrics>) -> Self {
+        Self { metrics }
+    }
+}
+
+impl TickObserver for MetricsTickObserver {
+    fn observe(&self, elapsed: std::time::Duration) {
+        self.metrics.observe_tick_latency(elapsed);
+    }
+}
 
 /// Match reporting seam. T3.5 deliberately has no storage writer.
 pub trait MatchSink: Send + Sync + 'static {
@@ -369,15 +394,23 @@ impl EngineLobbyHost {
         // SRV-10: the seed is drawn here and never comes from a client. The
         // match seed itself is drawn again at `StartMatch`.
         let match_config = config.with_seed(self.options.debug_seed.unwrap_or_else(random_seed));
-        let mut handle = spawn_engine(EngineInit {
-            lobby_id,
-            match_id,
-            host: player.clone(),
-            config: match_config.clone(),
-            visibility,
-            registry: self.games.registry(),
-            options: self.options.engine,
-        })
+        // OBS-3/T-LAT-5: the actor reports its LAT-2 interval here, so the
+        // metric has a call site on the real input path.
+        let tick_observer = Arc::new(MetricsTickObserver::new(Arc::clone(
+            self.supervisor.metrics(),
+        )));
+        let mut handle = spawn_engine_observed(
+            EngineInit {
+                lobby_id,
+                match_id,
+                host: player.clone(),
+                config: match_config.clone(),
+                visibility,
+                registry: self.games.registry(),
+                options: self.options.engine,
+            },
+            Some(tick_observer),
+        )
         .map_err(map_lobby)?;
         let events = handle.subscribe();
         let handle = Arc::new(handle);
@@ -1052,7 +1085,9 @@ impl LobbyHost for EngineLobbyHost {
                 }
                 ClientMessage::GameInput { action } => {
                     let lobby_id = seated(lobby_id)?;
-                    // SRV-9: the measured credit rides on every input.
+                    // SRV-9: the measured credit rides on every input. LAT-2 is
+                    // timed inside the actor, which is the only place that sees
+                    // the dequeue and the queued events.
                     self.send_command(
                         lobby_id,
                         Command::Input {

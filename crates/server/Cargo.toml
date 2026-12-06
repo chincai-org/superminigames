@@ -8,6 +8,10 @@ publish = false
 superminigames-core = { path = "../core" }
 superminigames-engine = { path = "../engine" }
 superminigames-protocol = { path = "../protocol" }
+# WSP-4: the game crates this binary serves. The `GameSet` in
+# `src/http/mod.rs` registers one factory per game, so each game crate is a
+# normal runtime dependency of the server and never the other way round.
+superminigames-games-chess = { path = "../games/chess" }
 
 # HTTP, WebSocket and TLS (spec 1.1; the allowlist additions are recorded in
 # spec/SPEC.md section 1.1 and scripts/check-deps.sh).

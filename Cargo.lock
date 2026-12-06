@@ -1951,6 +1951,7 @@ dependencies = [
 name = "superminigames-games-chess"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "superminigames-core",
 ]
 
@@ -1973,6 +1974,18 @@ name = "superminigames-games-xiangqi"
 version = "0.1.0"
 dependencies = [
  "superminigames-core",
+]
+
+[[package]]
+name = "superminigames-loadtest"
+version = "0.1.0"
+dependencies = [
+ "superminigames-botclient",
+ "superminigames-core",
+ "superminigames-games-chess",
+ "superminigames-protocol",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2014,6 +2027,7 @@ dependencies = [
  "superminigames-botclient",
  "superminigames-core",
  "superminigames-engine",
+ "superminigames-games-chess",
  "superminigames-protocol",
  "thiserror",
  "tokio",

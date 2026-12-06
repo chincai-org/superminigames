@@ -6,3 +6,10 @@ publish = false
 
 [dependencies]
 superminigames-core = { path = "../../core" }
+
+[dev-dependencies]
+# GAM-11: the shared conformance suite lives behind this feature.
+superminigames-core = { path = "../../core", features = ["test-support"] }
+# scripts/check-deps.sh permits serde_json as shared test tooling; the tests use
+# it only to build deterministic `PlayerId` values, as the engine tests do.
+serde_json = "1"

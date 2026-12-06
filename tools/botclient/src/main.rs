@@ -1,45 +1,36 @@
 #![forbid(unsafe_code)]
-//! `smg-botclient`: one bot, driven from a shell (T3.7).
-//!
-//! The binary is the manual face of the `superminigames-botclient` library: it
-//! takes a single-use WebSocket ticket that something else minted (SEC-7), joins
-//! a queue, a new lobby or an existing one, optionally sends one game action per
-//! round, and reports the message trace as it goes. A completed match exits `0`;
-//! a refusal, a timeout or an `Error` frame prints one line and exits `1`; bad
-//! arguments print the usage and exit `2`.
-//!
-//! A private lobby's join code is never put on the wire (PRO-15, LOB-3), so
-//! `--join-code` needs a code the caller already has.
+//! `smg-botclient`: a shell-driven client for manual and wire-level scenarios.
 
+use std::io::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use superminigames_botclient::{Bot, BotError, create_lobby, game_input, join_lobby};
-use superminigames_protocol::{ClientMessage, ServerMessage};
+use superminigames_botclient::{Bot, BotError, CERT_ENV, create_lobby, game_input, join_lobby};
+use superminigames_protocol::{ClientMessage, ErrorCode, RECONNECT_GRACE_SECS, ServerMessage};
 
-/// How long one read may take before the run is called lost (TMR-1).
+/// Bound for waiting on a server frame (TMR-1).
 const READ_BOUND: Duration = Duration::from_secs(30);
-
-/// The round limit `--create-lobby` asks for: one round, so a manual run is quick.
+/// Default short lobby duration for manual runs.
 const LOBBY_ROUNDS: u32 = 1;
-
-/// The per-round limit `--create-lobby` asks for, in seconds.
+/// Per-round limit when creating a manual lobby.
 const LOBBY_ROUND_SECS: u64 = 60;
-
-/// The absent-round limit `--create-lobby` asks for (PRS-3).
+/// Absent-round limit when creating a manual lobby (PRS-3).
 const LOBBY_ABSENT_LIMIT: u32 = 3;
-
-const USAGE: &str = "usage: smg-botclient --addr <ip:port> --ticket <ticket> \
-(--preset <name> | --create-lobby | --join-code <code>) \
-[--input-hex <hex>] [--until <queue|lobby|round|match>]";
+/// Short reconnect delay, strictly within the protocol grace (PRS-6).
+const WITHIN_GRACE_WAIT: Duration = Duration::from_secs(2);
+/// Delay beyond the protocol grace (PRS-7).
+const AFTER_GRACE_WAIT: Duration = Duration::from_secs(RECONNECT_GRACE_SECS + 2);
+/// Bound for obtaining a fresh single-use reconnect ticket (SEC-7).
+const RECONNECT_TICKET_BOUND: Duration = Duration::from_secs(10);
+const USAGE: &str = "usage: smg-botclient --addr <ip:port> --ticket <ticket> (--preset <name> | --create-lobby | --join-code <code>) [--input-hex <hex>] [--leave | --drop-and-reconnect <within|after> --reconnect-ticket-stdin | --absent-at-round-start] [--until <queue|lobby|round|match>]";
 
 fn main() -> ExitCode {
     let args = match Args::parse(std::env::args().skip(1)) {
         Ok(args) => args,
-        Err(message) => {
-            eprintln!("smg-botclient: {message}");
-            eprintln!("{USAGE}");
+        Err(error) => {
+            eprintln!("smg-botclient: {error}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -49,7 +40,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("smg-botclient: the async runtime could not start: {error}");
+            eprintln!("smg-botclient: runtime failed: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -62,125 +53,142 @@ fn main() -> ExitCode {
     }
 }
 
-/// What the caller asked the bot to do.
 struct Args {
-    /// The gateway's TLS address.
     addr: SocketAddr,
-    /// The already-minted single-use ticket (SEC-7).
     ticket: String,
-    /// Which way the bot enters a match.
     mode: Mode,
-    /// The action sent at every round start, if any (GAM-6).
     input: Option<Vec<u8>>,
-    /// The event that ends the run.
     until: Until,
+    scenario: Option<Scenario>,
 }
 
-/// How a bot reaches a match.
 enum Mode {
-    /// Join the matchmaking queue for a preset (MAT-2).
     Preset(String),
-    /// Create a one-round public lobby and host it (PRO-6).
     CreateLobby,
-    /// Join an existing lobby by its code (PRO-20).
     JoinCode(String),
 }
 
-/// The event a run stops at.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Leave,
+    ReconnectWithin,
+    ReconnectAfter,
+    AbsentAtRoundStart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Until {
-    /// The first `QueueStatus` (MAT-6).
     Queue,
-    /// The first seat in a lobby (PRO-7).
     Lobby,
-    /// The first `RoundStarting` (RND-8).
     Round,
-    /// `MatchFinished` (FIN-2), the exit run.
     Match,
 }
 
 impl Args {
-    /// Parse the command line, or say what is wrong with it.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut addr = None;
         let mut ticket = None;
         let mut mode = None;
         let mut input = None;
         let mut until = Until::Match;
+        let mut scenario = None;
+        let mut reconnect_ticket_stdin = false;
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "--addr" => {
                     let text = value()?;
-                    addr =
-                        Some(text.parse().map_err(|error| {
-                            format!("--addr {text} is not an address: {error}")
-                        })?);
+                    addr = Some(
+                        text.parse()
+                            .map_err(|error| format!("invalid --addr: {error}"))?,
+                    );
                 }
                 "--ticket" => ticket = Some(value()?),
-                "--preset" => {
-                    set_mode(&mut mode, Mode::Preset(value()?))?;
-                }
+                "--preset" => set_mode(&mut mode, Mode::Preset(value()?))?,
                 "--create-lobby" => set_mode(&mut mode, Mode::CreateLobby)?,
-                "--join-code" => {
-                    set_mode(&mut mode, Mode::JoinCode(value()?))?;
-                }
-                "--input-hex" => input = Some(hex(&value()?)?),
+                "--join-code" => set_mode(&mut mode, Mode::JoinCode(value()?))?,
+                "--input-hex" => input = Some(parse_hex(&value()?)?),
                 "--until" => {
-                    let text = value()?;
-                    until = match text.as_str() {
+                    until = match value()?.as_str() {
                         "queue" => Until::Queue,
                         "lobby" => Until::Lobby,
                         "round" => Until::Round,
                         "match" => Until::Match,
-                        other => {
-                            return Err(format!(
-                                "--until {other} is not one of queue, lobby, round, match"
-                            ));
-                        }
+                        other => return Err(format!("unknown --until value {other}")),
                     };
                 }
-                other => return Err(format!("{other} is not a flag this tool knows")),
+                "--leave" => set_scenario(&mut scenario, Scenario::Leave)?,
+                "--drop-and-reconnect" => {
+                    let selected = match value()?.as_str() {
+                        "within" => Scenario::ReconnectWithin,
+                        "after" => Scenario::ReconnectAfter,
+                        other => return Err(format!("unknown reconnect schedule {other}")),
+                    };
+                    set_scenario(&mut scenario, selected)?;
+                }
+                "--reconnect-ticket-stdin" => reconnect_ticket_stdin = true,
+                "--absent-at-round-start" => {
+                    set_scenario(&mut scenario, Scenario::AbsentAtRoundStart)?
+                }
+                other => return Err(format!("unknown flag {other}")),
             }
+        }
+        match (scenario, reconnect_ticket_stdin) {
+            (Some(Scenario::ReconnectWithin | Scenario::ReconnectAfter), true) => {}
+            (Some(Scenario::ReconnectWithin | Scenario::ReconnectAfter), false) => {
+                return Err("--drop-and-reconnect requires --reconnect-ticket-stdin".to_owned());
+            }
+            (_, true) => {
+                return Err("--reconnect-ticket-stdin requires --drop-and-reconnect".to_owned());
+            }
+            _ => {}
+        }
+        if scenario == Some(Scenario::AbsentAtRoundStart) && matches!(mode, Some(Mode::CreateLobby))
+        {
+            return Err(
+                "--absent-at-round-start needs at least 2 rounds; --create-lobby creates 1"
+                    .to_owned(),
+            );
         }
         Ok(Self {
             addr: addr.ok_or("--addr is required")?,
             ticket: ticket.ok_or("--ticket is required")?,
-            mode: mode.ok_or("one of --preset, --create-lobby or --join-code is required")?,
+            mode: mode.ok_or("one entry mode is required")?,
             input,
             until,
+            scenario,
         })
     }
 }
 
-/// Accepts one entry mode and refuses a second (PRO-6 has one entry per bot).
 fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
     if slot.is_some() {
-        return Err("only one of --preset, --create-lobby and --join-code may be given".to_owned());
+        return Err("choose exactly one entry mode".to_owned());
     }
     *slot = Some(mode);
     Ok(())
 }
 
-/// Decode a `--input-hex` value into the bytes a game action carries (GAM-6).
-fn hex(text: &str) -> Result<Vec<u8>, String> {
+fn set_scenario(slot: &mut Option<Scenario>, scenario: Scenario) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("choose at most one scenario mode".to_owned());
+    }
+    *slot = Some(scenario);
+    Ok(())
+}
+
+fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
     if !text.len().is_multiple_of(2) {
-        return Err(format!("--input-hex {text} has an odd number of digits"));
+        return Err("--input-hex needs pairs of hex digits".to_owned());
     }
     (0..text.len())
         .step_by(2)
-        .map(|index| {
-            u8::from_str_radix(&text[index..index + 2], 16)
-                .map_err(|error| format!("--input-hex {text} is not hexadecimal: {error}"))
-        })
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|e| e.to_string()))
         .collect()
 }
 
-/// Connects, enters a match the way `mode` says, and plays until `until`.
 async fn run(args: Args) -> Result<(), BotError> {
     let mut bot = Bot::connect(args.addr, &args.ticket).await?;
-    println!("connected to {}", args.addr);
-
     match &args.mode {
         Mode::Preset(preset) => {
             bot.send(ClientMessage::JoinQueue {
@@ -188,19 +196,21 @@ async fn run(args: Args) -> Result<(), BotError> {
             })
             .await?;
             if args.until == Until::Queue {
-                return read_until_queue(&mut bot).await;
-            }
-            let lobby_id = bot
-                .read_until(
-                    |message| match message {
-                        ServerMessage::MatchFound { lobby_id, .. } => Some(*lobby_id),
-                        _ => None,
-                    },
+                bot.read_until(
+                    |m| matches!(m, ServerMessage::QueueStatus { .. }).then_some(()),
                     READ_BOUND,
-                    "MatchFound",
+                    "QueueStatus",
                 )
                 .await?;
-            println!("paired into lobby {lobby_id:?}");
+                println!("QueueStatus received");
+                return Ok(());
+            }
+            bot.read_until(
+                |m| matches!(m, ServerMessage::MatchFound { .. }).then_some(()),
+                READ_BOUND,
+                "MatchFound",
+            )
+            .await?;
             bot.send(ClientMessage::SetReady { ready: true }).await?;
         }
         Mode::CreateLobby => {
@@ -210,51 +220,25 @@ async fn run(args: Args) -> Result<(), BotError> {
                 LOBBY_ABSENT_LIMIT,
             ))
             .await?;
-            let lobby_id = bot
-                .read_until(
-                    |message| match message {
-                        ServerMessage::LobbyState { snapshot } if snapshot.seats.len() == 1 => {
-                            Some(snapshot.lobby_id)
-                        }
-                        _ => None,
-                    },
-                    READ_BOUND,
-                    "the lobby's first snapshot",
-                )
-                .await?;
-            println!("created lobby {lobby_id:?}");
+            bot.read_until(
+                |m| matches!(m, ServerMessage::LobbyState { .. }).then_some(()),
+                READ_BOUND,
+                "LobbyState",
+            )
+            .await?;
             if args.until == Until::Lobby {
                 return Ok(());
             }
             bot.send(ClientMessage::SetReady { ready: true }).await?;
-            // LOB-13: only the host may start, and only once a partner is seated
-            // and ready; the wait is bounded so a lone run says so instead of
-            // hanging.
-            bot.read_until(
-                |message| match message {
-                    ServerMessage::LobbyState { snapshot }
-                        if snapshot.seats.len() == 2
-                            && snapshot.seats.iter().all(|seat| seat.ready) =>
-                    {
-                        Some(())
-                    }
-                    _ => None,
-                },
-                READ_BOUND,
-                "a ready partner in the lobby",
-            )
-            .await?;
+            bot.read_until(|m| matches!(m, ServerMessage::LobbyState { snapshot } if snapshot.seats.len() == 2 && snapshot.seats.iter().all(|s| s.ready)).then_some(()), READ_BOUND, "ready partner").await?;
             bot.send(ClientMessage::StartMatch).await?;
         }
         Mode::JoinCode(code) => {
             bot.send(join_lobby(code)?).await?;
             bot.read_until(
-                |message| match message {
-                    ServerMessage::LobbyState { .. } => Some(()),
-                    _ => None,
-                },
+                |m| matches!(m, ServerMessage::LobbyState { .. }).then_some(()),
                 READ_BOUND,
-                "the lobby's snapshot",
+                "LobbyState",
             )
             .await?;
             if args.until == Until::Lobby {
@@ -263,68 +247,196 @@ async fn run(args: Args) -> Result<(), BotError> {
             bot.send(ClientMessage::SetReady { ready: true }).await?;
         }
     }
-
-    play(&mut bot, args.input.as_deref(), args.until).await
+    play(bot, args).await
 }
 
-/// Reads the first queue status and stops (MAT-6).
-async fn read_until_queue(bot: &mut Bot) -> Result<(), BotError> {
-    let waited = bot
-        .read_until(
-            |message| match message {
-                ServerMessage::QueueStatus { waited_secs, .. } => Some(*waited_secs),
-                _ => None,
-            },
-            READ_BOUND,
-            "the queue status",
-        )
-        .await?;
-    println!("queued, waited {waited}s");
-    Ok(())
+async fn read_reconnect_ticket() -> Result<String, BotError> {
+    use tokio::io::AsyncBufReadExt;
+    println!("ready for a reconnect ticket");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let count = tokio::time::timeout(RECONNECT_TICKET_BOUND, stdin.read_line(&mut line))
+        .await
+        .map_err(|_| BotError::Timeout {
+            waiting_for: "a reconnect ticket on stdin",
+            after: RECONNECT_TICKET_BOUND,
+        })??;
+    if count == 0 || line.trim().is_empty() {
+        return Err(BotError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "stdin ended or supplied an empty reconnect ticket",
+        )));
+    }
+    Ok(line.trim().to_owned())
 }
 
-/// Plays rounds until `until` is reached, sending `input` at every round start.
-async fn play(bot: &mut Bot, input: Option<&[u8]>, until: Until) -> Result<(), BotError> {
-    let mut sent: u32 = 0;
+async fn play(mut bot: Bot, args: Args) -> Result<(), BotError> {
+    let mut sent_input = false;
     loop {
         let message = bot
             .next_message(READ_BOUND)
             .await?
             .ok_or(BotError::Timeout {
-                waiting_for: "the next message",
+                waiting_for: "next server frame",
                 after: READ_BOUND,
             })?;
-        match &message {
-            ServerMessage::RoundStarting {
-                round_index,
-                game_id,
-                time_limit_secs,
-                ..
-            } => {
-                println!(
-                    "round {round_index} started: {game_id} ({time_limit_secs}s limit), \
-                     input #{sent}"
-                );
-                if let Some(bytes) = input {
-                    bot.send(game_input(bytes)).await?;
-                    sent += 1;
+        println!("{message:?}");
+        match message {
+            ServerMessage::RoundStarting { .. } if args.scenario == Some(Scenario::Leave) => {
+                bot.send(ClientMessage::LeaveLobby).await?;
+                loop {
+                    let follow = bot
+                        .next_message(READ_BOUND)
+                        .await?
+                        .ok_or(BotError::Timeout {
+                            waiting_for: "leave result",
+                            after: READ_BOUND,
+                        })?;
+                    println!("{follow:?}");
+                    if matches!(
+                        follow,
+                        ServerMessage::MatchFinished { .. } | ServerMessage::LobbyClosed { .. }
+                    ) {
+                        return Ok(());
+                    }
                 }
-                if until == Until::Round {
+            }
+            ServerMessage::RoundStarting { .. }
+                if matches!(
+                    args.scenario,
+                    Some(Scenario::ReconnectWithin | Scenario::ReconnectAfter)
+                ) && !sent_input =>
+            {
+                let schedule = args.scenario.expect("matched reconnect scenario");
+                let _ = bot.disconnect().await?;
+                let delay = if schedule == Scenario::ReconnectWithin {
+                    WITHIN_GRACE_WAIT
+                } else {
+                    AFTER_GRACE_WAIT
+                };
+                tokio::time::sleep(delay).await;
+                let ticket = read_reconnect_ticket().await?;
+                let cert = std::env::var(CERT_ENV).map_err(|_| BotError::MissingCertificate)?;
+                bot = Bot::connect_with_cert(args.addr, &ticket, Path::new(&cert)).await?;
+                bot.read_until(
+                    |m| matches!(m, ServerMessage::Resync { .. }).then_some(()),
+                    READ_BOUND,
+                    "Resync",
+                )
+                .await?;
+                let bytes = args.input.as_deref().unwrap_or(&[0x01]);
+                match bot.send(game_input(bytes)).await {
+                    Ok(()) => {}
+                    Err(error)
+                        if schedule == Scenario::ReconnectAfter
+                            && error.code() == Some(ErrorCode::PlayerLeftRound) =>
+                    {
+                        println!("post-grace input refused: {error}");
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+                if schedule == Scenario::ReconnectAfter {
+                    let started = tokio::time::Instant::now();
+                    loop {
+                        let remaining = READ_BOUND.saturating_sub(started.elapsed());
+                        if remaining.is_zero() {
+                            return Err(BotError::Timeout {
+                                waiting_for: "PlayerLeftRound after grace expiry",
+                                after: READ_BOUND,
+                            });
+                        }
+                        match bot.next_message(remaining).await {
+                            Err(error) if error.code() == Some(ErrorCode::PlayerLeftRound) => {
+                                println!("post-grace input refused: {error}");
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                            // Broadcasts such as ScoreUpdate and PlayerStatus may
+                            // precede the refusal on this connection.
+                            Ok(Some(message)) => println!("{message:?}"),
+                            Ok(None) => {
+                                return Err(BotError::Timeout {
+                                    waiting_for: "PlayerLeftRound after grace expiry",
+                                    after: READ_BOUND,
+                                });
+                            }
+                        }
+                    }
+                }
+                sent_input = true;
+            }
+            ServerMessage::RoundScored { .. }
+                if args.scenario == Some(Scenario::AbsentAtRoundStart) =>
+            {
+                // PRS-12/RND-14: the drop lands in the round break, so the next
+                // round starts with this seat absent and scores a forfeit.
+                let _ = bot.disconnect().await?;
+                println!("disconnected during round break");
+                return Ok(());
+            }
+            ServerMessage::RoundStarting { .. } => {
+                if let Some(input) = args.input.as_deref() {
+                    bot.send(game_input(input)).await?;
+                }
+                sent_input = true;
+                if args.until == Until::Round {
                     return Ok(());
                 }
             }
-            ServerMessage::MatchFinished { ranking } => {
-                println!("match finished: {ranking:?}");
+            ServerMessage::MatchFinished { .. } | ServerMessage::LobbyClosed { .. } => {
                 return Ok(());
             }
-            ServerMessage::LobbyClosed { reason } => {
-                println!("lobby closed: {reason:?}");
-                return Ok(());
-            }
-            ServerMessage::Error { code, message } => {
-                println!("server error {code:?}: {message}");
-            }
-            other => println!("{other:?}"),
+            _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, Scenario};
+
+    fn parse(extra: &[&str]) -> Result<Args, String> {
+        let base = [
+            "--addr",
+            "127.0.0.1:1",
+            "--ticket",
+            "ticket",
+            "--join-code",
+            "ABC123",
+        ];
+        Args::parse(
+            base.into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned),
+        )
+    }
+
+    // TEST: T-PRS-8
+    // REQ: PRS-6, PRS-7
+    #[test]
+    fn t_prs_8_reconnect_modes_require_stdin_ticket() {
+        assert!(parse(&["--drop-and-reconnect", "within"]).is_err());
+        assert!(parse(&["--drop-and-reconnect", "within", "--reconnect-ticket-stdin"]).is_ok());
+        assert!(parse(&["--drop-and-reconnect", "after", "--reconnect-ticket-stdin"]).is_ok());
+        assert!(parse(&["--reconnect-ticket-stdin"]).is_err());
+    }
+
+    // TEST: T-LOB-13
+    // REQ: LOB-17
+    #[test]
+    fn t_lob_13_leave_flag_is_accepted() {
+        assert_eq!(parse(&["--leave"]).unwrap().scenario, Some(Scenario::Leave));
+    }
+
+    // TEST: T-PRS-6
+    // REQ: PRS-12, RND-14
+    #[test]
+    fn t_prs_6_absent_flag_is_accepted_for_supplied_multiround_lobby() {
+        assert_eq!(
+            parse(&["--absent-at-round-start"]).unwrap().scenario,
+            Some(Scenario::AbsentAtRoundStart)
+        );
     }
 }

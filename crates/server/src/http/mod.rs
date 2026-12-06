@@ -112,13 +112,12 @@ pub fn build_state_with_email(
     build_state_inner(config, store, email, None)
 }
 
-/// Build the lobby layer a live server runs (SRV-1, T3.5).
+/// Build the lobby layer a live server runs (SRV-1, T3.5, WSP-4).
 ///
-/// M4 and M5 add the game crates that register their factories here; until a
-/// game exists the set is empty and `StartMatch` is refused by the engine for
-/// want of an eligible game (LOB-12). That is the honest state of the build, not
-/// a placeholder: the host, the directory, the admission control and the event
-/// pump in front of it are the real ones.
+/// M4 registers chess; M5 adds the remaining four game crates to the same list.
+/// A build with no game registered would still work — the engine refuses
+/// `StartMatch` for want of an eligible game (LOB-12) — but the list is the
+/// honest set of games this binary serves.
 fn platform_host(
     config: Arc<Config>,
     store: PgStore,
@@ -137,7 +136,8 @@ fn platform_host(
     let host = Arc::new(EngineLobbyHost::with_sink(
         supervisor,
         store,
-        GameSet::new(Vec::new()),
+        // WSP-4: every game crate this build serves, registered by factory.
+        GameSet::new(vec![superminigames_games_chess::create]),
         options,
         Arc::new(TracingMatchSink),
     ));

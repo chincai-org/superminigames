@@ -1,0 +1,25 @@
+[package]
+name = "superminigames-loadtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "smg-loadtest"
+path = "src/main.rs"
+
+[dependencies]
+# The wire types and the ids/config the messages name (spec 1.1, the same pair
+# the bot tool takes).
+superminigames-core = { path = "../../crates/core" }
+superminigames-protocol = { path = "../../crates/protocol" }
+# The bot tool is the client half of the harness: this crate drives it for real
+# instead of reimplementing the TLS and subprotocol rules (T3.7).
+superminigames-botclient = { path = "../botclient" }
+# T4.4: every input must be a legal chess move, or the engine answers
+# `InputRejected` and the LAT-2 interval is never taken. Sending moves the
+# rules accept is what makes the measurement mean anything.
+superminigames-games-chess = { path = "../../crates/games/chess" }
+# HTTP: the ws-ticket call and reading `/metrics` as text.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util", "sync"] }
+thiserror = "2"

@@ -11,6 +11,7 @@
 //! The actor drives the lobby and its match slots from one task, including
 //! presence checks, selected games, deadlines, reports and overload handling.
 
+use std::sync::Arc;
 use std::time::Duration;
 use superminigames_core::config::{MatchConfig, SettingsUpdate};
 use superminigames_core::ids::{LobbyId, MatchId, Player, PlayerId, Visibility};
@@ -151,6 +152,21 @@ fn closed_event_stream() -> mpsc::Receiver<EngineEvent> {
     receiver
 }
 
+/// Observes the LAT-2 interval of one accepted game input (OBS-3, T-LAT-5).
+///
+/// The interval starts when the actor dequeues `Command::Input` and ends when
+/// the events that input produced have been queued on the outbound channel.
+/// Only the actor sees both ends, so the server hands it an observer rather
+/// than timing the command's reply, which would also include the time the
+/// command spent waiting for the inbox.
+///
+/// LAT-3: an implementation MUST be cheap and MUST NOT perform I/O or block;
+/// the server records one atomic histogram observation.
+pub trait TickObserver: Send + Sync {
+    /// Records one measured interval.
+    fn observe(&self, elapsed: Duration);
+}
+
 /// One inbox item: a command and the channel its result returns on (ARC-2).
 struct Envelope {
     command: Command,
@@ -165,7 +181,22 @@ struct Envelope {
 /// # Errors
 /// Returns [`LobbyError::Config`] when `init.config` fails validation.
 pub fn spawn_engine(init: EngineInit) -> Result<EngineHandle, LobbyError> {
-    spawn_engine_with_event_capacity(init, DEFAULT_EVENT_CAPACITY)
+    spawn_engine_observed(init, None)
+}
+
+/// [`spawn_engine`] with an observer for the LAT-2 interval (OBS-3, T-LAT-5).
+///
+/// `section 3` fixes the shape of [`EngineInit`] and [`EngineOptions`], so the
+/// observer is passed here instead of as one more field: the live server
+/// supplies the metrics recorder, and tests and the fuzz target pass `None`.
+///
+/// # Errors
+/// As [`spawn_engine`].
+pub fn spawn_engine_observed(
+    init: EngineInit,
+    tick_observer: Option<Arc<dyn TickObserver>>,
+) -> Result<EngineHandle, LobbyError> {
+    spawn_engine_inner(init, DEFAULT_EVENT_CAPACITY, tick_observer)
 }
 
 /// [`spawn_engine`] with an explicit outbound event capacity (ARC-8, ARC-10).
@@ -176,6 +207,14 @@ pub fn spawn_engine(init: EngineInit) -> Result<EngineHandle, LobbyError> {
 pub fn spawn_engine_with_event_capacity(
     init: EngineInit,
     event_capacity: usize,
+) -> Result<EngineHandle, LobbyError> {
+    spawn_engine_inner(init, event_capacity, None)
+}
+
+fn spawn_engine_inner(
+    init: EngineInit,
+    event_capacity: usize,
+    tick_observer: Option<Arc<dyn TickObserver>>,
 ) -> Result<EngineHandle, LobbyError> {
     let EngineInit {
         lobby_id,
@@ -236,6 +275,7 @@ pub fn spawn_engine_with_event_capacity(
         game_wake: None,
         slot_away_announced: Vec::new(),
         left_mid_match: false,
+        tick_observer,
     };
     let _task = tokio::spawn(actor.run(receiver));
     Ok(EngineHandle {
@@ -279,6 +319,9 @@ struct Actor {
     /// Set by a `Leave` during the match (LOB-17). Together with one InMatch
     /// player left, it ends the match after the interrupted round is recorded.
     left_mid_match: bool,
+    /// LAT-2: receives the dequeue-to-queued interval of each accepted input
+    /// (OBS-3, T-LAT-5). `None` in tests and the fuzz target.
+    tick_observer: Option<Arc<dyn TickObserver>>,
 }
 
 impl Actor {
@@ -851,6 +894,10 @@ impl Actor {
                 lag_credit_ms,
                 received_at,
             } => {
+                // LAT-2: the interval opens when the actor dequeues the input.
+                // `handle_round_command` is called straight from the dequeue, so
+                // its entry is that instant.
+                let dequeued_at = Instant::now();
                 let step = match self.runner.as_mut() {
                     Some(runner) => runner.submit_input(received_at, player, action, lag_credit_ms),
                     None => return Err(EngineError::Input(InputError::NotInRound)),
@@ -858,6 +905,10 @@ impl Actor {
                 match step {
                     Ok(step) => {
                         self.publish_round_events(round_index, step.events);
+                        // The events are queued, so the interval closes here.
+                        if let Some(observer) = self.tick_observer.as_ref() {
+                            observer.observe(dequeued_at.elapsed());
+                        }
                         Ok(())
                     }
                     Err(error) => Err(EngineError::Input(match error {

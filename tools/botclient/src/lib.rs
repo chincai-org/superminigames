@@ -18,7 +18,7 @@
 //! encode a built message with the protocol codec and decode it back, so a frame
 //! is never trusted that a server would reject.
 
-use std::future::Future;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,12 +26,6 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::pem::PemObject;
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
-
 use superminigames_core::config::GameFilterMode;
 use superminigames_core::game::GameAction;
 use superminigames_core::ids::JoinCode;
@@ -39,6 +33,11 @@ use superminigames_protocol::{
     ClientMessage, Envelope, ErrorCode, LobbyConfig, LobbyRef, LobbyVisibility, ProtocolError,
     RankEntry, ServerMessage, decode_server, encode_client,
 };
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 /// The subprotocol the gateway selects (PLAN 3.3).
 pub const SUBPROTOCOL: &str = "smg.v1";
@@ -93,6 +92,9 @@ pub enum BotError {
     /// The transport failed.
     #[error("the websocket transport failed: {0}")]
     Transport(#[from] tokio_tungstenite::tungstenite::Error),
+    /// A socket could not be created, bound or connected (T4.4 load test).
+    #[error("the socket could not be prepared: {0}")]
+    Io(#[from] std::io::Error),
     /// The server sent a frame this build cannot decode.
     #[error("the server sent a frame this build cannot decode: {0}")]
     Protocol(#[from] ProtocolError),
@@ -302,6 +304,9 @@ pub fn game_input(action: &[u8]) -> ClientMessage {
 pub struct Bot {
     socket: Socket,
     seen: Vec<ServerMessage>,
+    /// Frames read while keeping the socket alive that the caller has not asked
+    /// for yet. A barrier keepalive must not swallow the next real event.
+    deferred: VecDeque<ServerMessage>,
 }
 
 impl Bot {
@@ -330,6 +335,44 @@ impl Bot {
         ticket: &str,
         cert: &Path,
     ) -> Result<Self, BotError> {
+        let tcp = TcpStream::connect(addr).await?;
+        Self::handshake(tcp, addr, ticket, cert).await
+    }
+
+    /// Connect from a chosen local address (T4.4 load test).
+    ///
+    /// The load test gives every bot pair its own loopback source address, so
+    /// one run stays under the per-peer connection cap (SEC-9) without the
+    /// server having to relax it.
+    ///
+    /// # Errors
+    /// [`BotError::Io`] when the socket cannot be prepared or bound, plus
+    /// everything [`Bot::connect_with_cert`] can return.
+    pub async fn connect_from_with_cert(
+        addr: SocketAddr,
+        local: SocketAddr,
+        ticket: &str,
+        cert: &Path,
+    ) -> Result<Self, BotError> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(local)?;
+        let tcp = socket.connect(addr).await?;
+        Self::handshake(tcp, addr, ticket, cert).await
+    }
+
+    /// Upgrade an established socket to `wss://` and assert `smg.v1`.
+    ///
+    /// # Errors
+    /// Everything [`Bot::connect_with_cert`] documents, minus the connect.
+    async fn handshake(
+        tcp: TcpStream,
+        addr: SocketAddr,
+        ticket: &str,
+        cert: &Path,
+    ) -> Result<Self, BotError> {
+        // PRO-11/LAT-1: no Nagle delay on a latency-sensitive socket.
+        tcp.set_nodelay(true)?;
         let config = pinned_client_config(cert)?;
         // The URI names the pinned certificate's own name, because SNI is
         // checked against it (the server's harness builds the same URI).
@@ -353,11 +396,10 @@ impl Bot {
                 .map_err(|error| BotError::Tls(format!("the ticket is not a header: {error}")))?,
         );
 
-        let (socket, response) = match tokio_tungstenite::connect_async_tls_with_config(
+        let (socket, response) = match tokio_tungstenite::client_async_tls_with_config(
             request,
+            tcp,
             None,
-            // PRO-11/LAT-1: no Nagle delay on a latency-sensitive socket.
-            true,
             Some(Connector::Rustls(config)),
         )
         .await
@@ -387,12 +429,61 @@ impl Bot {
         Ok(Self {
             socket,
             seen: Vec::new(),
+            deferred: VecDeque::new(),
         })
+    }
+
+    /// Send an application-level ping and wait for its matching pong (LAT-6).
+    ///
+    /// The load-test harness sends this while a match waits at the measurement
+    /// barrier, so an idle socket still carries traffic and the server's
+    /// 15-second lost-peer timer (SRV-3) does not drop it.
+    ///
+    /// # Errors
+    /// [`BotError::Timeout`] when no matching pong arrives, plus transport and
+    /// protocol errors from sending and reading frames.
+    pub async fn ping(&mut self, nonce: u64, within: Duration) -> Result<(), BotError> {
+        self.send(ClientMessage::Ping { nonce }).await?;
+        loop {
+            let message = tokio::time::timeout(within, self.recv_frame("the matching pong"))
+                .await
+                .map_err(|_| BotError::Timeout {
+                    waiting_for: "the matching pong",
+                    after: within,
+                })??;
+            match message {
+                ServerMessage::Pong { nonce: got } if got == nonce => return Ok(()),
+                // Anything else arrived before the pong: keep it for the caller
+                // instead of dropping the event it is waiting for.
+                other => self.deferred.push_back(other),
+            }
+        }
     }
 
     /// Every message this bot has seen, in order.
     pub fn seen(&self) -> &[ServerMessage] {
         &self.seen
+    }
+
+    /// Close the socket and hand back the frames this bot saw before the drop.
+    ///
+    /// The bot is consumed: the WebSocket cannot be used once its close frame
+    /// has gone out, so a caller that wants to reconnect builds a new [`Bot`]
+    /// with a fresh ticket (SEC-7).
+    ///
+    /// A peer that is already gone is a normal disconnect, not an error; any
+    /// other transport failure while writing the close frame is reported.
+    ///
+    /// # Errors
+    /// [`BotError::Transport`] when the close frame cannot be written for a
+    /// reason other than the connection already being closed.
+    pub async fn disconnect(mut self) -> Result<Vec<ServerMessage>, BotError> {
+        match self.socket.send(Message::Close(None)).await {
+            Ok(())
+            | Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)
+            | Err(tokio_tungstenite::tungstenite::Error::AlreadyClosed) => Ok(self.seen),
+            Err(error) => Err(BotError::Transport(error)),
+        }
     }
 
     /// Send one client message as a binary frame (PRO-1).
@@ -418,7 +509,10 @@ impl Bot {
         &mut self,
         within: Duration,
     ) -> Result<Option<ServerMessage>, BotError> {
-        match tokio::time::timeout(within, self.next_frame("a message")).await {
+        if let Some(message) = self.deferred.pop_front() {
+            return Ok(Some(message));
+        }
+        match tokio::time::timeout(within, self.recv_frame("a message")).await {
             Ok(result) => result.map(Some),
             Err(_) => Ok(None),
         }
@@ -470,8 +564,16 @@ impl Bot {
         .await
     }
 
-    /// The next decodable server message, waiting as long as it takes.
+    /// The next decodable server message, replaying any deferred one first.
     async fn next_frame(&mut self, waiting_for: &'static str) -> Result<ServerMessage, BotError> {
+        if let Some(message) = self.deferred.pop_front() {
+            return Ok(message);
+        }
+        self.recv_frame(waiting_for).await
+    }
+
+    /// The next decodable message from the socket, ignoring the deferred queue.
+    async fn recv_frame(&mut self, waiting_for: &'static str) -> Result<ServerMessage, BotError> {
         loop {
             let frame = self
                 .socket
