@@ -10,4 +10,6 @@ pub mod directory;
 pub mod fanout;
 pub mod host;
 
-pub use host::{EngineLobbyHost, GameSet, HostOptions, MatchSink, TracingMatchSink};
+pub use host::{
+    EngineLobbyHost, GameSet, HostOptions, MatchSink, StorageMatchSink, TracingMatchSink,
+};

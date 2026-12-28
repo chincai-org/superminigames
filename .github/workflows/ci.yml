@@ -4,10 +4,9 @@
 # build, test, format, wasm and supply-chain checks. It needs no secrets and no
 # write access: `contents: read` is enough for every step.
 #
-# VER-19 staging: Verus is introduced in the hardening milestone (plan M8).
-# Until then VER-12..VER-18, T-VER-1, T-VER-2 and T-VER-4 are NOT enforced in
-# CI. The escape-hatch scan and the clause-ID scan below therefore run
-# NON-BLOCKING; task T8.2 flips them to blocking when Verus lands.
+# VER-10, VER-12, VER-17, VER-18: from M8 (task T8.2) on, Verus verifies
+# `superminigames-logic` (VER-10) and the escape-hatch scan (T-VER-1) and the
+# clause-ID scan (T-VER-4) are blocking.
 
 name: CI
 
@@ -201,18 +200,26 @@ jobs:
       - name: cargo-audit (SEC-13, T-SEC-8)
         run: cargo audit
 
-      # VER-19 staging: these two scans are NOT enforced until milestone M8.
-      # They run non-blocking for now; task T8.2 removes `continue-on-error`
-      # (and adds the Verus step) once `logic` is set up for Verus.
-      - name: Verus escape-hatch scan (VER-17, T-VER-1) [non-blocking until M8]
-        continue-on-error: true
+      # VER-17, T-VER-1: no `assume`, `admit`, `external_body` or `external`
+      # in `logic` without a human `APPROVED-BY:` marker.
+      - name: Verus escape-hatch scan (VER-17, T-VER-1)
         run: bash scripts/check-verus-escapes.sh
 
-      - name: Clause-ID scan (VER-18, T-VER-4) [non-blocking until M8]
-        continue-on-error: true
+      # VER-18, T-VER-4: every `requires`/`ensures` clause in `logic` names
+      # the requirement ID it comes from.
+      - name: Clause-ID scan (VER-18, T-VER-4)
         run: bash scripts/check-clause-ids.sh
 
-      # T8.2 placeholder: when Verus lands (plan M8, VER-10, VER-12, T-VER-2)
-      # add a blocking step here:
-      #   cargo verus verify -p superminigames-logic
-      # Verus is deliberately not installed or run before T8.2 (VER-19).
+      # VER-10, VER-11, VER-12, VER-14, T-VER-2: Verus proves the VER-14
+      # properties of `superminigames-logic`. The Verus release is pinned to
+      # match the `vstd` version in crates/logic/Cargo.toml.
+      - name: Install Verus (VER-10, T-VER-2)
+        run: |
+          set -euo pipefail
+          VERUS_VERSION=0.2026.10.26.d17fbd0
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" -o verus.zip
+          unzip -q verus.zip
+          echo "$PWD/verus-x86-linux" >> "$GITHUB_PATH"
+
+      - name: Verify logic with Verus (VER-10, VER-12, T-VER-2)
+        run: cargo verus verify -p superminigames-logic

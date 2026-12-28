@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use vstd::prelude::*;
+
 pub mod outcome;
 pub mod phase;
 pub mod places;

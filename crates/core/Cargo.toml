@@ -18,5 +18,13 @@ rand_chacha = "0.3"
 [dev-dependencies]
 # scripts/check-deps.sh permits serde_json as shared test tooling.
 serde_json = "1"
+# T8.5, VER-31/VER-32: Criterion benchmarks (default features off: no plotters
+# or rayon in the lock file; scripts/check-deps.sh permits criterion).
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
 [features]
 test-support = []
+
+[[bench]]
+name = "rng"
+harness = false

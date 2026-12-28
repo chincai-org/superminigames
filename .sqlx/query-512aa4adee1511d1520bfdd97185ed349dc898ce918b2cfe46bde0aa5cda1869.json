@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE match_players SET player_id = NULL WHERE player_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "512aa4adee1511d1520bfdd97185ed349dc898ce918b2cfe46bde0aa5cda1869"
+}

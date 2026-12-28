@@ -12,6 +12,10 @@ superminigames-protocol = { path = "../protocol" }
 # `src/http/mod.rs` registers one factory per game, so each game crate is a
 # normal runtime dependency of the server and never the other way round.
 superminigames-games-chess = { path = "../games/chess" }
+superminigames-games-checkers = { path = "../games/checkers" }
+superminigames-games-xiangqi = { path = "../games/xiangqi" }
+superminigames-games-shogi = { path = "../games/shogi" }
+superminigames-games-doushouqi = { path = "../games/doushouqi" }
 
 # HTTP, WebSocket and TLS (spec 1.1; the allowlist additions are recorded in
 # spec/SPEC.md section 1.1 and scripts/check-deps.sh).
@@ -35,6 +39,7 @@ tokio = { version = "1", features = [
     "sync",
     "signal",
     "io-util",
+    "fs",
 ] }
 # CI-5 / PERF-10: trace and debug are compiled out of release builds.
 tracing = { version = "0.1", features = ["release_max_level_info"] }
@@ -42,6 +47,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# T6.1 (STO-3, STO-7): MessagePack for the persisted replay log payload.
+# The same crate and version `superminigames-protocol` already depends on.
+rmp-serde = "1"
 thiserror = "2"
 
 # SEC-2, SEC-6, SEC-11, SEC-15: Argon2id, SHA-256 tokens, parameterized SQL and
@@ -91,3 +99,11 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # T3.7: the end-to-end tests drive two real bots over the public TLS listener.
 # Dev-only, and the bot crate never depends on the server, so no cycle exists.
 superminigames-botclient = { path = "../../tools/botclient" }
+
+# T8.5, VER-31/VER-32: Criterion benchmarks (default features off: no plotters
+# or rayon in the lock file; scripts/check-deps.sh permits criterion).
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "gateway"
+harness = false

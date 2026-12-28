@@ -4,8 +4,8 @@
 //! leaving, idle timeout) or from any non-terminal phase by overload, and
 //! `InRound` is reachable only from `Starting`).
 //!
-//! VER-19: proptest covers the VER-14 properties over arbitrary inputs until
-//! Verus lands in T8.2.
+//! VER-19: proptest mirrors the VER-14 properties over arbitrary inputs
+//! alongside the Verus proofs of T8.2.
 
 use std::collections::BTreeSet;
 

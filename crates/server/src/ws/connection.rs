@@ -101,6 +101,10 @@ pub async fn serve(
     let mut in_round = false;
     let mut next_ping = last_frame + rtt::PING_HEARTBEAT;
     let mut nonce: u64 = 0;
+    // PLAN 1.5 `server_turnaround`: the instant an input frame was read, kept
+    // until the frame it provokes has been written. Both halves of the socket are
+    // driven from this one loop, so a plain local is enough.
+    let mut input_read: Option<Instant> = None;
 
     let end = loop {
         // `biased` keeps the order deterministic. A slow signal is checked first
@@ -122,6 +126,11 @@ pub async fn serve(
                     }
                     if !write_message(&mut sink, Message::Binary(frame.bytes), &slow).await {
                         break End::Slow;
+                    }
+                    // PLAN 1.5: the frame just written is the answer to the input
+                    // read below, so this closes one server turnaround.
+                    if let Some(read) = input_read.take() {
+                        state.metrics.observe_server_turnaround(read.elapsed());
                     }
                 }
             },
@@ -169,16 +178,24 @@ pub async fn serve(
                             // the peer is alive (SRV-3).
                         }
                         Message::Binary(frame) => {
+                            // PLAN 1.5: start the turnaround clock for this frame.
+                            input_read = Some(now);
                             if !limiter.check_at("input", now) {
                                 // SEC-9: the input budget is spent. The frame is
                                 // dropped and the player is told, so a scripted
                                 // client cannot turn a burst into engine load.
+                                // The direct answer below is not a broadcast, so
+                                // it ends the turnaround window itself: leaving it
+                                // open would charge some later frame's wait to
+                                // this rejected input.
+                                input_read = None;
                                 if !send_error(&mut sink, &slow, ErrorCode::RateLimited, "too many inputs").await {
                                     break End::Slow;
                                 }
                             } else {
                                 match handle_frame(&state, player, &mut joins, &mut sink, &slow, &rtt, &frame).await {
-                                    Ok(()) => {}
+                                    Ok(FrameOutcome::Dispatched) => {}
+                                    Ok(FrameOutcome::Answered) => input_read = None,
                                     Err(end) => break end,
                                 }
                             }
@@ -263,6 +280,15 @@ async fn send_error(sink: &mut Sink, slow: &SlowSignal, code: ErrorCode, message
     }
 }
 
+/// What [`handle_frame`] did with a client frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameOutcome {
+    /// Handed the input to the lobby layer; a queued frame will answer it.
+    Dispatched,
+    /// Answered the frame directly, so no queued frame owes a turnaround.
+    Answered,
+}
+
 /// Handles one binary frame from the client (PRO-2, PRO-10, SRV-6, SRV-12).
 ///
 /// Returns `Err(end)` when the connection must stop, which is the case for a
@@ -277,7 +303,7 @@ async fn handle_frame(
     slow: &SlowSignal,
     rtt: &RttEwma,
     frame: &[u8],
-) -> Result<(), End> {
+) -> Result<FrameOutcome, End> {
     // SRV-4: the budget is charged against the clock at the moment the frame is
     // read, which is what the loop's own reading would be.
     let now = Instant::now();
@@ -309,7 +335,11 @@ async fn handle_frame(
             "too many failed join attempts",
         )
         .await;
-        return if sent { Ok(()) } else { Err(End::Slow) };
+        return if sent {
+            Ok(FrameOutcome::Answered)
+        } else {
+            Err(End::Slow)
+        };
     }
 
     // LAT-6: the application-level `Ping` exists only for the client's own
@@ -319,11 +349,15 @@ async fn handle_frame(
             Ok(frame) => frame,
             Err(error) => {
                 tracing::error!(error = %error, "cannot encode a pong");
-                return Ok(());
+                return Ok(FrameOutcome::Answered);
             }
         };
         let written = write_message(sink, Message::Binary(Bytes::from(pong)), slow).await;
-        return if written { Ok(()) } else { Err(End::Slow) };
+        return if written {
+            Ok(FrameOutcome::Answered)
+        } else {
+            Err(End::Slow)
+        };
     }
 
     // LAT-7, T-LAT-4: the credit is this process's own measurement. The client has
@@ -335,7 +369,7 @@ async fn handle_frame(
         .dispatch(player, envelope.msg, lag_credit_ms)
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(FrameOutcome::Dispatched),
         Err(error) => {
             // SRV-4: a rejected join is the one failure the budget counts. A
             // full lobby or a wrong phase is not a guess at a code, so it is
@@ -348,7 +382,11 @@ async fn handle_frame(
             let code = error.code();
             let message = error.message().to_owned();
             let written = send_error(sink, slow, code, &message).await;
-            if written { Ok(()) } else { Err(End::Slow) }
+            if written {
+                Ok(FrameOutcome::Answered)
+            } else {
+                Err(End::Slow)
+            }
         }
     }
 }

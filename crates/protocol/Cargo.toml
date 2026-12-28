@@ -20,3 +20,10 @@ json = ["dep:serde_json"]
 # Shared test tooling (scripts/check-deps.sh): the wire-key assertions decode a
 # frame into a generic value, and the `json` feature round-trip needs it too.
 serde_json = "1"
+# T8.5, VER-31/VER-32: Criterion benchmarks (default features off: no plotters
+# or rayon in the lock file; scripts/check-deps.sh permits criterion).
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "codec"
+harness = false

@@ -3,7 +3,8 @@
 //! The public listener must speak TLS 1.3 and nothing else, keep the accepted
 //! socket low-latency, and never let one silent client stall it. This file
 //! checks the TLS 1.2 rejection, the absent plaintext path, a successful 1.3
-//! request with HSTS, `TCP_NODELAY`, and the bounded handshake (SEC-17).
+//! request with HSTS, `TCP_NODELAY`, and the bounded, non-blocking handshake
+//! (SEC-17).
 
 mod support;
 
@@ -87,30 +88,48 @@ async fn t_lat_1_accepted_socket_has_nodelay() {
 #[tokio::test]
 // REQ: SEC-17, T-SEC-17
 async fn t_sec_17_a_stalled_handshake_does_not_block_accept() {
-    // Shorten the handshake budget so the test proves the accept loop advances
-    // without waiting the 10 s default.
+    // A five-second handshake budget is far longer than the request below: an
+    // accept loop that awaited the handshake would still be parked when the
+    // one-second outer timeout fires.
     let server =
-        TestServer::start_with_handshake_timeout(&config_from_env(), Duration::from_millis(250))
-            .await;
+        TestServer::start_with_handshake_timeout(&config_from_env(), Duration::from_secs(5)).await;
 
     // A client that connects and never sends a ClientHello (SEC-17).
-    let mut stalled = tokio::net::TcpStream::connect(server.tls_addr)
+    let stalled = tokio::net::TcpStream::connect(server.tls_addr)
         .await
         .expect("open a stalled TCP connection");
 
-    // The next real connection must still be served. Without the timeout
-    // wrapper the accept loop stays parked on the stalled socket, so this
-    // request never completes and the outer timeout fails the test.
+    // The next real connection must still be served immediately, while the
+    // first handshake is still pending.
     let response = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(1),
         https_get(server.tls_addr, "/", ClientVersions::Tls13),
     )
     .await
     .expect("a stalled handshake must not block the next accept")
-    .expect("the TLS 1.3 request must succeed after the stall times out");
+    .expect("the TLS 1.3 request must succeed while the stall is pending");
     assert_eq!(response.status, 404);
 
-    // The server dropped the stalled socket when its handshake timed out.
+    // Dropping the silent client lets its pending handshake finish as an EOF,
+    // so graceful shutdown does not wait out the long timeout.
+    drop(stalled);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+// REQ: SEC-17, T-SEC-17
+async fn t_sec_17_a_stalled_handshake_is_dropped_at_the_timeout() {
+    // Shorten the handshake budget so the test proves the connection task closes
+    // a stalled handshake at the deadline without waiting the 10 s default.
+    let server =
+        TestServer::start_with_handshake_timeout(&config_from_env(), Duration::from_millis(250))
+            .await;
+
+    let mut stalled = tokio::net::TcpStream::connect(server.tls_addr)
+        .await
+        .expect("open a stalled TCP connection");
+
+    // The server drops the stalled socket when its handshake times out.
     let mut byte = [0_u8; 1];
     let read = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut byte)).await;
     assert!(

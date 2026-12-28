@@ -83,6 +83,15 @@ pub struct Config {
     /// `SMG_MAX_CONNECTIONS_PER_ACCOUNT`: concurrent `/ws` connections per
     /// account (SEC-9).
     pub max_connections_per_account: usize,
+    /// `SMG_WEB_ROOT`: directory of the built web app served on the public
+    /// listener (SRV-13). Unset keeps the public fallback a bare 404.
+    pub web_root: Option<PathBuf>,
+    /// `SMG_ACME_ROOT`: webroot certbot writes HTTP-01 challenges into; the
+    /// optional plaintext redirect listener serves them (SEC-1).
+    pub acme_root: Option<PathBuf>,
+    /// `SMG_HTTP_REDIRECT_ADDR`: optional plaintext listener that only
+    /// redirects to HTTPS (SEC-1, T-SEC-10). Unset means no plaintext socket.
+    pub http_redirect_addr: Option<SocketAddr>,
 }
 
 impl Config {
@@ -181,6 +190,17 @@ impl Config {
 
         let log = optional(&mut lookup, "SMG_LOG").unwrap_or_else(|| DEFAULT_LOG.to_owned());
 
+        // SRV-13: the built web app may be served from the same origin as the
+        // API. SPEC-GAP: the web root, the ACME webroot and the optional
+        // plaintext redirect listener are deployment choices the spec leaves
+        // open (SEC-1 allows one plaintext listener that only redirects).
+        let web_root = optional(&mut lookup, "SMG_WEB_ROOT").map(PathBuf::from);
+        let acme_root = optional(&mut lookup, "SMG_ACME_ROOT").map(PathBuf::from);
+        let http_redirect_addr = match optional(&mut lookup, "SMG_HTTP_REDIRECT_ADDR") {
+            Some(value) => Some(ConfigError::address("SMG_HTTP_REDIRECT_ADDR", value)?),
+            None => None,
+        };
+
         // SEC-9: a cap of zero would refuse every connection, which is a
         // misconfiguration rather than a limit, so it fails at startup.
         let max_connections_per_ip = positive(
@@ -221,6 +241,9 @@ impl Config {
             log,
             max_connections_per_ip,
             max_connections_per_account,
+            web_root,
+            acme_root,
+            http_redirect_addr,
         })
     }
 }

@@ -1,13 +1,15 @@
 //! In-house metrics (OBS-3, LAT-2, PLAN 1.5, T3.2).
 //!
-//! Counters, one gauge and a small fixed-bucket histogram, all over atomics so
+//! Counters, one gauge and small fixed-bucket histograms, all over atomics so
 //! recording never blocks the tick path. [`Metrics::render`] writes the
 //! Prometheus text exposition format (OBS-4 leaves the transport to us, so
 //! `/metrics` serves this on the loopback listener).
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use crate::auth::password::HashPool;
 
 /// Bucket bounds for the sub-millisecond latency histograms (LAT-2, PLAN 1.5).
 const LATENCY_SECONDS: &[f64] = &[0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01];
@@ -17,17 +19,20 @@ const ROUND_SECONDS: &[f64] = &[0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900
 const GAME_SLOTS: usize = 64;
 
 /// Every metric the server records (OBS-3, LAT-2).
-#[derive(Debug)]
 pub struct Metrics {
     lobby_created_total: AtomicU64,
     disconnects_total: AtomicU64,
     matches_completed_total: AtomicU64,
+    engine_overload_total: AtomicU64,
     task_panics_total: AtomicU64,
     live_matches: AtomicU64,
     game_selection_total: GameCounters,
     round_duration_seconds: Histogram,
-    tick_latency_seconds: Histogram,
+    tick_latency_seconds: GameHistograms,
     server_turnaround_seconds: Histogram,
+    /// The password-hash pool, bound once at start-up so the SEC-3 queue depth
+    /// is read at scrape time instead of sampled on the request path.
+    hash_pool: OnceLock<Arc<HashPool>>,
 }
 
 impl Metrics {
@@ -37,6 +42,7 @@ impl Metrics {
             lobby_created_total: AtomicU64::new(0),
             disconnects_total: AtomicU64::new(0),
             matches_completed_total: AtomicU64::new(0),
+            engine_overload_total: AtomicU64::new(0),
             task_panics_total: AtomicU64::new(0),
             live_matches: AtomicU64::new(0),
             game_selection_total: GameCounters::new(),
@@ -45,7 +51,7 @@ impl Metrics {
                 "Wall-clock duration of one scored round",
                 ROUND_SECONDS,
             ),
-            tick_latency_seconds: Histogram::new(
+            tick_latency_seconds: GameHistograms::new(
                 "smg_tick_latency_seconds",
                 "Engine actor dequeue-to-events latency",
                 LATENCY_SECONDS,
@@ -55,7 +61,17 @@ impl Metrics {
                 "Frame read to frame written turnaround",
                 LATENCY_SECONDS,
             ),
+            hash_pool: OnceLock::new(),
         }
+    }
+
+    /// Attach the hash pool so its queue depth is exposed (OBS-3, SEC-3).
+    ///
+    /// Called once at start-up. A second call is ignored, so a scrape can only
+    /// ever see one pool and the gauge cannot start reporting another server's
+    /// backlog.
+    pub fn bind_hash_pool(&self, pool: Arc<HashPool>) {
+        let _ = self.hash_pool.set(pool);
     }
 
     /// A lobby was created (OBS-3).
@@ -71,6 +87,14 @@ impl Metrics {
     /// A match reached `MatchFinished` (OBS-3).
     pub fn match_completed(&self) {
         self.matches_completed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The engine dropped its event stream because it was full (ARC-10, OBS-3).
+    ///
+    /// ARC-10 makes the engine cancel rather than block, so this counter is the
+    /// only signal that a lobby was lost to backpressure instead of to play.
+    pub fn engine_overloaded(&self) {
+        self.engine_overload_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A supervised task panicked and was isolated (PLAN 1.7).
@@ -93,9 +117,10 @@ impl Metrics {
         self.round_duration_seconds.observe(duration);
     }
 
-    /// Record the LAT-2 tick latency for one input (LAT-2, T-LAT-5).
-    pub fn observe_tick_latency(&self, duration: Duration) {
-        self.tick_latency_seconds.observe(duration);
+    /// Record the LAT-2 tick latency for one input of `game` (LAT-2, OBS-3,
+    /// T-LAT-5).
+    pub fn observe_tick_latency(&self, game: &str, duration: Duration) {
+        self.tick_latency_seconds.observe(game, duration);
     }
 
     /// Record the PLAN 1.5 server turnaround for one input.
@@ -126,6 +151,12 @@ impl Metrics {
         );
         render_counter(
             &mut out,
+            "smg_engine_overload_total",
+            "Lobbies cancelled because the engine event channel was full",
+            &self.engine_overload_total,
+        );
+        render_counter(
+            &mut out,
             "smg_task_panics_total",
             "Supervised tasks that panicked",
             &self.task_panics_total,
@@ -138,6 +169,15 @@ impl Metrics {
             self.live_matches.load(Ordering::Relaxed)
         ));
 
+        // SEC-3: the depth of the bounded hash queue. A gauge, not a counter,
+        // because the interesting fact is how full the pool is right now.
+        let queue_depth = self
+            .hash_pool
+            .get()
+            .map_or(0, |pool: &Arc<HashPool>| pool.queue_depth());
+        out.push_str("# HELP smg_hash_pool_queue_depth Password hashes waiting for a slot\n");
+        out.push_str("# TYPE smg_hash_pool_queue_depth gauge\n");
+        out.push_str(&format!("smg_hash_pool_queue_depth {queue_depth}\n"));
         out.push_str("# HELP smg_game_selection_total Rounds started per game\n");
         out.push_str("# TYPE smg_game_selection_total counter\n");
         for (game, count) in self.game_selection_total.snapshot() {
@@ -151,6 +191,18 @@ impl Metrics {
         self.tick_latency_seconds.render(&mut out);
         self.server_turnaround_seconds.render(&mut out);
         out
+    }
+}
+
+impl std::fmt::Debug for Metrics {
+    /// `HashPool` holds no `Debug` impl, so the bound pool is reported as its
+    /// presence rather than by the semaphore internals.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Metrics")
+            .field("live_matches", &self.live_matches.load(Ordering::Relaxed))
+            .field("hash_pool_bound", &self.hash_pool.get().is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -272,36 +324,130 @@ impl Histogram {
     fn render(&self, out: &mut String) {
         out.push_str(&format!("# HELP {} {}\n", self.name, self.help));
         out.push_str(&format!("# TYPE {} histogram\n", self.name));
+        self.render_series(None, out);
+    }
 
+    /// Writes the bucket, sum and count series of one family.
+    ///
+    /// `label` is the single `(name, value)` pair the family carries, or `None`
+    /// for an unlabelled family. The `HELP`/`TYPE` header belongs to the family
+    /// and is written once by whoever renders it.
+    fn render_series(&self, label: Option<(&str, &str)>, out: &mut String) {
+        let (bucket_label, series_label) = match label {
+            Some((name, value)) => {
+                let value = escape_label(value);
+                (
+                    format!("{name}=\"{value}\","),
+                    format!("{{{name}=\"{value}\"}}"),
+                )
+            }
+            None => (String::new(), String::new()),
+        };
         let mut cumulative = 0_u64;
         for (index, bound) in self.bounds.iter().enumerate() {
-            cumulative += self
-                .buckets
-                .get(index)
-                .map_or(0, |bucket| bucket.load(Ordering::Relaxed));
+            cumulative += self.bucket_count(index);
             out.push_str(&format!(
-                "{}_bucket{{le=\"{bound}\"}} {cumulative}\n",
+                "{}_bucket{{{bucket_label}le=\"{bound}\"}} {cumulative}\n",
                 self.name
             ));
         }
-        cumulative += self
-            .buckets
-            .get(self.bounds.len())
-            .map_or(0, |bucket| bucket.load(Ordering::Relaxed));
+        cumulative += self.bucket_count(self.bounds.len());
         out.push_str(&format!(
-            "{}_bucket{{le=\"+Inf\"}} {cumulative}\n",
+            "{}_bucket{{{bucket_label}le=\"+Inf\"}} {cumulative}\n",
             self.name
         ));
         out.push_str(&format!(
-            "{}_sum {}\n",
+            "{}_sum{series_label} {}\n",
             self.name,
             seconds_text(self.sum_micros.load(Ordering::Relaxed))
         ));
         out.push_str(&format!(
-            "{}_count {}\n",
+            "{}_count{series_label} {}\n",
             self.name,
             self.count.load(Ordering::Relaxed)
         ));
+    }
+
+    /// One bucket's raw observation count, `0` past the end of the array.
+    fn bucket_count(&self, index: usize) -> u64 {
+        self.buckets
+            .get(index)
+            .map_or(0, |bucket| bucket.load(Ordering::Relaxed))
+    }
+}
+
+/// One LAT-2 histogram family labelled by `GameId` (OBS-3, LAT-2).
+///
+/// The label set is discovered at runtime, exactly like [`GameCounters`]: each
+/// game owns one slot of a fixed array and claims its label once with a
+/// [`OnceLock`], so recording stays a plain atomic update on the input path
+/// (LAT-3). The labelled series replaces an unlabelled total, which Prometheus
+/// reads back with `sum by (le)`.
+#[derive(Debug)]
+struct GameHistograms {
+    name: &'static str,
+    help: &'static str,
+    slots: Vec<GameHistogramSlot>,
+}
+
+/// One game's series: its label, claimed once, and its own buckets.
+#[derive(Debug)]
+struct GameHistogramSlot {
+    label: OnceLock<String>,
+    histogram: Histogram,
+}
+
+impl GameHistograms {
+    fn new(name: &'static str, help: &'static str, bounds: &'static [f64]) -> Self {
+        Self {
+            name,
+            help,
+            slots: (0..GAME_SLOTS)
+                .map(|_| GameHistogramSlot {
+                    label: OnceLock::new(),
+                    histogram: Histogram::new(name, help, bounds),
+                })
+                .collect(),
+        }
+    }
+
+    /// Record one observation for `game`, claiming a free slot on first sight.
+    ///
+    /// A full table drops the observation: the registry is far smaller than
+    /// [`GAME_SLOTS`], and dropping beats blocking or growing on the tick path.
+    fn observe(&self, game: &str, duration: Duration) {
+        for slot in &self.slots {
+            match slot.label.get() {
+                Some(label) if label == game => {
+                    slot.histogram.observe(duration);
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    if slot.label.set(game.to_owned()).is_ok() {
+                        slot.histogram.observe(duration);
+                        return;
+                    }
+                    // Another thread claimed the slot between the read and the
+                    // set; record it when it claimed our label, else keep going.
+                    if slot.label.get().is_some_and(|label| label == game) {
+                        slot.histogram.observe(duration);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes one family header and the series of every game seen so far.
+    fn render(&self, out: &mut String) {
+        out.push_str(&format!("# HELP {} {}\n", self.name, self.help));
+        out.push_str(&format!("# TYPE {} histogram\n", self.name));
+        for slot in &self.slots {
+            if let Some(label) = slot.label.get() {
+                slot.histogram.render_series(Some(("game", label)), out);
+            }
+        }
     }
 }
 

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO matches (id, lobby_id, seed, rounds, round_time_limit_secs,\n                      max_absent_round_starts, filter_mode, filter_game_ids,\n                      started_at, ended_at, ended_early)\n               VALUES ($1, $2, 7, 1, 60, 2, 'allow', ARRAY[]::text[],\n                       now() + make_interval(days => $3::int),\n                       now() + make_interval(days => $3::int), false)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f8fe55fbfa527f1df81506653e214affab53b5a0e2124d7c80f246bf7e9ec635"
+}

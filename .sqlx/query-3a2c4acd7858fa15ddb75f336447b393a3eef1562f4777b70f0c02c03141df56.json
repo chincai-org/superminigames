@@ -1,0 +1,110 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.id, m.ended_at, m.rounds, m.ended_early,\n                      mine.final_rank, mine.total_points,\n                      opponent.player_id AS \"opponent_id?\",\n                      opponent_account.username::text AS \"opponent_username?\"\n               FROM matches m\n               JOIN match_players mine\n                 ON mine.match_id = m.id AND mine.player_id = $1\n               LEFT JOIN match_players opponent\n                 ON opponent.match_id = m.id AND opponent.seat <> mine.seat\n               LEFT JOIN accounts opponent_account\n                 ON opponent_account.id = opponent.player_id\n              WHERE ($2::timestamptz IS NULL OR (m.ended_at, m.id) < ($2::timestamptz, $3::uuid))\n              ORDER BY m.ended_at DESC, m.id DESC\n              LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rounds",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "rounds"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "ended_early",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "ended_early"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "final_rank",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "final_rank"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "total_points",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "total_points"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "opponent_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "player_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "opponent_username?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "3a2c4acd7858fa15ddb75f336447b393a3eef1562f4777b70f0c02c03141df56"
+}

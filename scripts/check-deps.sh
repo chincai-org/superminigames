@@ -42,9 +42,9 @@ GAME_PREFIX = "superminigames-games-"
 
 # spec 1.1 "MAY depend on" column, one entry per workspace crate (WSP-2).
 ALLOWED_NORMAL = {
-    # verus only: `vstd` and `builtin` arrive with the Verus toolchain (VER-10),
-    # not as Cargo dependencies, so logic has no normal dependency.
-    "superminigames-logic": set(),
+    # spec 1.1 (VER-10, VER-11): `vstd` and `builtin` are the Verus crates
+    # that arrive with the Verus toolchain; `logic` imports the `vstd` prelude.
+    "superminigames-logic": {"vstd", "builtin"},
     "superminigames-core": {
         "superminigames-logic",
         "serde",
@@ -87,6 +87,10 @@ ALLOWED_NORMAL = {
         "argon2",
         "sha2",
         "lettre",
+        # T6.1 replay logs (STO-3, STO-7): MessagePack payloads written by the
+        # storage module. Same crate and version `superminigames-protocol`
+        # already uses; added with user approval and mirrored in spec 1.1.
+        "rmp-serde",
         # Added by the orchestrator for M3 (user-approved 2026): JSON HTTP
         # bodies, typed errors, structured logging, TLS termination and WS
         # framing. `rustls` is the only TLS provider; `tokio-rustls` is its
@@ -111,7 +115,15 @@ ALLOWED_NORMAL = {
     # spec 1.1: game crates are allowed too (UIX-9, WSP-4); added below once the
     # workspace package names are known. The server registers the same crates
     # (WSP-4), so it is granted them there too.
-    "superminigames-client": {"superminigames-protocol", "superminigames-core"},
+    # T7.1: `wasm-bindgen`/`js-sys` are the WASM bindings of PLAN section 7's
+    # "Web UI" row and `uuid` parses the `player_id` UUID (spec 1.1, WSP-8).
+    "superminigames-client": {
+        "superminigames-protocol",
+        "superminigames-core",
+        "wasm-bindgen",
+        "js-sys",
+        "uuid",
+    },
     # T3.7: the bot tool is a lib + bin outside the game service. It speaks the
     # wire protocol over a real TLS WebSocket, exactly like the server's gateway
     # tests, so it needs the same client transport and nothing from the server.
@@ -125,15 +137,19 @@ ALLOWED_NORMAL = {
         "thiserror",
     },
     # T4.4: the load test drives many real bots against a real server child.
-    # It is the client half of a measurement, so it takes the bot tool instead
-    # of reimplementing the TLS and subprotocol rules, and it needs the chess
-    # rules to send moves the engine accepts (a rejected input never reaches
-    # the LAT-2 interval). Nothing here is a runtime dependency of the service.
+    # T4.4: the load test drives many real bots against a real server child.
+    # It is the client half of a measurement and mirrors every registered game's
+    # legal moves so each engine-accepted input reaches the LAT-2 interval. None
+    # of these rule dependencies is runtime service code.
     "superminigames-loadtest": {
         "superminigames-protocol",
         "superminigames-core",
         "superminigames-botclient",
         "superminigames-games-chess",
+        "superminigames-games-checkers",
+        "superminigames-games-xiangqi",
+        "superminigames-games-shogi",
+        "superminigames-games-doushouqi",
         "tokio",
         "thiserror",
     },
@@ -226,6 +242,22 @@ for package in metadata["packages"]:
                 else f"{parent} MAY not depend on any crate"
             )
             failures.append(f"{edge} ({kind}): spec 1.1: {rule}; {child} is not allowed")
+
+# T-VER-6 / VER-10: only `superminigames-logic` may declare
+# `[package.metadata.verus]`, and it must opt in with `verify = true`.
+for package in metadata["packages"]:
+    verus_meta = (package.get("metadata") or {}).get("verus")
+    if package["name"] == "superminigames-logic":
+        if not isinstance(verus_meta, dict) or verus_meta.get("verify") is not True:
+            failures.append(
+                "superminigames-logic: VER-10 (T-VER-6): `logic` must declare "
+                "`[package.metadata.verus] verify = true`"
+            )
+    elif verus_meta is not None:
+        failures.append(
+            f"{package['name']}: VER-10 (T-VER-6): only superminigames-logic may "
+            f"declare `[package.metadata.verus]`"
+        )
 
 if failures:
     print("check-deps: dependency allowlist violations (spec 1.1):", file=sys.stderr)

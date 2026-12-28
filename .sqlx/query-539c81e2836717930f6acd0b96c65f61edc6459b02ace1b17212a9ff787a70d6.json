@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sessions (id, account_id, token_hash, expires_at, revoked_at)\n               VALUES ($1, $2, $3, now() + make_interval(hours => $4::int),\n                       CASE WHEN $5 THEN now() ELSE NULL END)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Int4",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "539c81e2836717930f6acd0b96c65f61edc6459b02ace1b17212a9ff787a70d6"
+}

@@ -1,7 +1,7 @@
 # Traceability (generated, do not edit)
 
 Generated from `spec/SPEC.md` by `spec/traceability.py`.
-MUST requirements: 129. Uncovered: 0.
+MUST requirements: 132. Uncovered: 0.
 
 | Requirement | Verified by |
 |---|---|
@@ -11,6 +11,7 @@ MUST requirements: 129. Uncovered: 0.
 | ARC-7 | tests: T-ARC-4 |
 | ARC-8 | tests: T-SRV-7, T-ARC-1 |
 | ARC-10 | tests: T-ARC-1 |
+| CLK-6 | tests: T-GME-15 |
 | FLR-1 | tests: T-FLR-1, T-FLR-4 |
 | FLR-2 | tests: T-FLR-1 |
 | FLR-4 | tests: T-FLR-3, T-FLR-4 |
@@ -66,17 +67,17 @@ MUST requirements: 129. Uncovered: 0.
 | PRO-19 | tests: T-PRO-10 |
 | PRO-20 | tests: T-SRV-8 |
 | PRO-21 | tests: T-PRO-12 |
+| PRO-22 | tests: T-PRO-13 |
 | PRS-4 | tests: T-SCR-9, T-PRS-4 |
 | PRS-6 | tests: T-PRS-1, T-PRS-8, T-PRS-11 |
 | PRS-7 | tests: T-PRS-8 |
 | PRS-8 | tests: T-PRS-7 |
 | PRS-11 | tests: T-GAM-6 |
-| REP-2 | tests: T-REP-1, T-GME-10 |
+| REP-2 | tests: T-REP-1, T-STO-3, T-GME-10 |
 | RND-9 | tests: T-SCR-6 |
 | RND-11 | tests: T-PRO-11, T-MTH-3, T-GME-8 |
 | RND-12 | tests: T-FLR-1 |
 | RND-13 | tests: T-PRS-9, T-PRS-10 |
-| RND-15 | tests: T-MTH-5 |
 | RNG-1 | tests: T-RNG-1 |
 | RNG-4 | tests: T-RNG-5 |
 | RNG-5 | tests: T-RNG-2 |
@@ -105,6 +106,8 @@ MUST requirements: 129. Uncovered: 0.
 | SRV-12 | tests: T-SRV-9 |
 | STO-1 | tests: T-WSP-1; CI: CI-1 |
 | STO-6 | tests: T-STO-1 |
+| STO-7 | tests: T-STO-3 |
+| STO-8 | tests: T-STO-4 |
 | TMR-1 | tests: T-TMR-8, T-TMR-9 |
 | TMR-2 | tests: T-TMR-6 |
 | TMR-4 | tests: T-TMR-1, T-TMR-2 |

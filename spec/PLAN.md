@@ -85,7 +85,7 @@ Release profile: `lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, and `panic
 2. A second player sends `JoinLobby` (with the code for private lobbies). Players send `SetReady`. The host sends `StartMatch`.
 3. At `StartMatch` the server draws the match seed from the OS CSPRNG (SRV-10) and passes it with the command; the engine validates config and enters `Starting` for slot 0.
 
-**C. Round start** (all inside the actor, `ROUND_BREAK` after the previous round, RND-15)
+**C. Round start** (all inside the actor, `ROUND_BREAK` before every slot including the first, RND-15)
 1. Presence snapshot, streak update, removal (PRS-2, PRS-3); end-of-match check (RND-2); participant check (RND-3).
 2. Build the pool, derive the pick and `game_seed` from the keyed ChaCha8 streams (PLL-1, RNG-3, RNG-10).
 3. Up to 4 attempts: fresh instance from the factory, `initialize(game_seed, players, time_limit_ms)`.
@@ -132,6 +132,8 @@ Targets are PERF-1 and PERF-2.
 | Kernel socket buffers (outside process RSS, but real RAM) | tune `tcp_rmem` and `tcp_wmem` |
 
 **Risk:** TLS and socket buffers may exceed the 100 KiB budget. Mitigations, in order: lower per-connection buffer sizes and `rustls` buffer limits; pool buffers; terminate TLS at an edge proxy on the same host or a separate tier. If TLS moves out of the server, SEC-1 and T-SEC-10 must be updated first. Decide with measurements from M4, not guesses.
+
+**M4 result (chess, up to 20,000 live matches, as reported by the load test):** 58 to 62 KiB per match (target 100 KiB), `tick_latency` p99 100 us (target 1 ms), memory per match flat as the count grows. **Decision (T4.5, provisional until the measurement checks in TASK.md Notes are confirmed):** keep TLS in the server and use the default allocator; no proxy and no `mimalloc` or `jemalloc` for now. Re-measure at 50,000 matches in T8.3.
 
 Admission control: `SMG_MAX_LIVE_MATCHES` refuses new lobbies with `ServerBusy` instead of degrading running matches (PERF-7).
 
@@ -253,13 +255,15 @@ CREATE TABLE round_results (
   match_id           uuid NOT NULL,
   round_index        smallint NOT NULL,
   seat               smallint NOT NULL,
-  place              smallint NOT NULL,
-  points             smallint NOT NULL,       -- scale 12, so 0..=12
+  participated       boolean NOT NULL,                  -- in RoundRecord.participants
+  place              smallint,                          -- NULL when the round has no placements (skipped)
+  points             smallint NOT NULL DEFAULT 0,       -- scale 12, so 0..=12
   disqualification   text CHECK (disqualification IN ('timer_expired', 'left_round')),
-  removed_this_round boolean NOT NULL DEFAULT false,
-  forfeited          boolean NOT NULL DEFAULT false,   -- absent in a forfeit round (RND-14)
+  forfeited          boolean NOT NULL DEFAULT false,    -- absent in a forfeit round (RND-14)
+  removed_this_round boolean NOT NULL DEFAULT false,    -- removed at this round's start (PRS-3)
   PRIMARY KEY (match_id, round_index, seat),
-  FOREIGN KEY (match_id, round_index) REFERENCES rounds ON DELETE CASCADE
+  FOREIGN KEY (match_id, round_index) REFERENCES rounds ON DELETE CASCADE,
+  FOREIGN KEY (match_id, seat) REFERENCES match_players ON DELETE CASCADE
 );
 
 -- 0004_replays.sql (written only when replay recording is enabled, STO-3)
@@ -277,19 +281,31 @@ CREATE TABLE replay_logs (
 ```
 
 Notes:
-- Participants of a round are the seats in `round_results` with `forfeited = false`; a skipped round has no rows.
+- `round_results` has one row for every seat in every recorded round, including skipped rounds. `participated` mirrors `RoundRecord.participants`; `place` is NULL when the round has no placements; `disqualification`, `forfeited` and `removed_this_round` mirror the record fields. Insert `match_players` first. A stored match must rebuild an equal `MatchReport` (STO-8).
+- Migrations 0003 and 0004 are unreleased: edit them in place and reset the local database. Once a migration has been applied anywhere else, it is immutable; add a new one instead.
 - A match is written in one transaction after `MatchFinished`.
 - Persisted by default: matches, players, rounds, results, accounts, sessions. Not persisted: live round state (STO-4).
 
 ### 2.4 Retention and deletion (SEC-14)
 
 - Account deletion (`DELETE /api/v1/me`): set `match_players.player_id = NULL` for that account (match history stays, anonymized), then delete the account row, its sessions and its email tokens.
-- Expired and revoked sessions, expired email tokens and pending accounts older than 24 h are purged by a daily job.
+- Expired and revoked sessions, expired email tokens, pending accounts older than 24 h and replay logs older than 30 days are purged by a daily job.
 - Logs are retained at most 30 days; IP addresses are truncated or hashed.
 
 ### 2.5 Replay log format
 
-A `ReplayLog` serialized with MessagePack: `{ game, game_seed, players, time_limit_ms, inputs: [(at_ms, GameInput)] }`, plus a `format` version column. Replaying: fresh instance, `initialize(game_seed, players, time_limit_ms)`, feed `(at_ms, input)` in order (REP-2).
+Off by default (`SMG_RECORD_REPLAYS`). When on, one `replay_logs` row per round that ran. `game_seed` and `time_limit_ms` are columns; `format = 1`. `log` is MessagePack (named maps):
+
+```text
+{ "game": "<game id>",
+  "players": [seat, ...],                       // first-mover order
+  "inputs": [ [at_ms, input], ... ] }           // exact tick order
+input = { "player": { "seat": n, "action": bytes, "lag_credit_ms": n } }
+      | { "left": seat }
+      | "time_advanced"
+```
+
+Players are stored as seat numbers, never as player ids (STO-7), so account deletion needs no replay rewrite. Replaying: fresh instance, `initialize(game_seed, players, time_limit_ms)`, feed `(at_ms, input)` in order (REP-2). Replay logs older than 30 days are purged (section 2.4).
 
 ### 2.6 Client state mirror (`client` crate)
 
@@ -454,6 +470,7 @@ pub enum ServerMessage {
     LobbyCode { code: JoinCode },                             // PRO-21, host of a private lobby only
     QueueStatus { state: QueueState, waited_secs: u32 },      // MAT-6
     MatchFound { lobby_id: LobbyId, accept_secs: u32 },       // MAT-3
+    RoundCountdown { round_index: u32, starts_in_secs: u32 },          // PRO-22
     RoundStarting { round_index: u32, game_id: GameId, game_name: String,
                     participants: Vec<PlayerId>, time_limit_secs: u64 },
     GameEvent { round_index: u32, payload: bytes },
@@ -611,7 +628,7 @@ superminigames/
 |   +-- engine/                   # package superminigames-engine
 |   |   +-- src/{lib,types,actor,lobby,registry,selection,round,presence,report,replay,error}.rs
 |   |   +-- tests/                # lobby, round, presence, timer, failure, match tests (paused time)
-|   |   +-- fuzz/                 # targets: engine_commands, replay_log_decode
+|   |   +-- fuzz/                 # target: engine_commands
 |   |   +-- benches/              # round simulation, tick loop
 |   +-- server/                   # package superminigames-server (binary)
 |   |   +-- src/
@@ -624,7 +641,7 @@ superminigames/
 |   |   |   +-- email/{sender,templates}.rs
 |   |   |   +-- storage/{mod,pg,queue}.rs      # Storage trait + PostgreSQL implementation
 |   |   +-- tests/                # integration: HTTP, WebSocket, security, load harness
-|   |   +-- fuzz/                 # targets: auth_input, storage_load
+|   |   +-- fuzz/                 # targets: auth_input, storage_load, replay_log_decode
 |   +-- client/                   # package superminigames-client
 |   |   +-- src/{lib,state,commands,premove,clock_display,wasm}.rs
 |   |   +-- tests/

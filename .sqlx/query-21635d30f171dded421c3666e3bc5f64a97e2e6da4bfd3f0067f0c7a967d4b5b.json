@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM replay_logs\n               USING matches\n               WHERE replay_logs.match_id = matches.id\n                 AND matches.ended_at <= now() - interval '30 days'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "21635d30f171dded421c3666e3bc5f64a97e2e6da4bfd3f0067f0c7a967d4b5b"
+}

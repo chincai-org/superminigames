@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT game_id, game_seed, time_limit_ms, format, log\n               FROM replay_logs\n               WHERE match_id = $1 AND round_index = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "game_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "replay_logs",
+            "name": "game_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "game_seed",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "replay_logs",
+            "name": "game_seed"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "time_limit_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "replay_logs",
+            "name": "time_limit_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "format",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "replay_logs",
+            "name": "format"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "log",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "replay_logs",
+            "name": "log"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0db31ed2518b10f471cf9ce0c4f22985858126ca572167292b2489dc582d6bf5"
+}

@@ -1,0 +1,24 @@
+[package]
+name = "superminigames-games-xiangqi-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+superminigames-core = { path = "../../../core", features = ["test-support"] }
+superminigames-games-xiangqi = { path = ".." }
+serde_json = "1"
+
+[[bin]]
+name = "game_action_xiangqi"
+path = "fuzz_targets/game_action_xiangqi.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

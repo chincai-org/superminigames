@@ -217,6 +217,13 @@ pub enum ServerMessage {
         /// Seconds to accept, `15` today (MAT-3).
         accept_secs: u64,
     },
+    /// A round slot's countdown before it starts (PRO-22, RND-15).
+    RoundCountdown {
+        /// Slot index from `0` (RND-2).
+        round_index: u32,
+        /// Seconds until the slot starts, `ROUND_BREAK` today (RND-15).
+        starts_in_secs: u64,
+    },
     /// A round slot started (PRO-7, RND-8).
     RoundStarting {
         /// Slot index from `0` (RND-2).

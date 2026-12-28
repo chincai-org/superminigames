@@ -4,8 +4,25 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# VER-10 (T-VER-6): only `logic` opts in to Verus verification.
+[package.metadata.verus]
+verify = true
+
 [dependencies]
+# VER-11, spec 1.1: `logic` may depend only on `vstd` when Verus is enabled.
+vstd = "=0.0.0-2026-10-25-0158"
 
 [dev-dependencies]
-# VER-5: property tests cover the VER-14 properties until Verus lands (T8.2).
+# VER-5: property tests cover the VER-14 properties alongside the Verus proofs.
 proptest = "1"
+
+# T8.5, VER-31/VER-32: Criterion benchmarks. scripts/check-deps.sh permits
+# criterion as shared test tooling; default features are off so neither
+# plotters nor rayon enters the lock file.
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "scoring"
+harness = false
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }

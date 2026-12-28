@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE accounts SET created_at = now() - interval '25 hours' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7dc6bb74d7681ed9bb634ccae116ae8136c513cf5c8a9c9af18ba4320cf3e8d6"
+}

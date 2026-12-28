@@ -1,7 +1,8 @@
 //! The authentication endpoints (T3.3).
 //!
 //! Routes: `POST /api/v1/login`, `POST /api/v1/logout`,
-//! `POST /api/v1/logout-all`, `GET /api/v1/me`, `POST /api/v1/ws-ticket`,
+//! `POST /api/v1/logout-all`, `GET` and `DELETE /api/v1/me`,
+//! `POST /api/v1/ws-ticket`,
 //! `POST /api/v1/register`, `POST /api/v1/email/verify` and
 //! `POST /api/v1/email/resend` (PLAN 3.2). Forgot, reset and change password
 //! live in [`crate::http::password`].
@@ -33,7 +34,7 @@ use uuid::Uuid;
 use superminigames_protocol::ErrorCode;
 
 use crate::auth::password::{
-    MAX_PASSWORD_CHARS, normalize_for_verify, normalize_password, validate_username,
+    MAX_PASSWORD_CHARS, check_password_policy, normalize_for_verify, validate_username,
 };
 use crate::auth::reset::{self, EmailTokenKind};
 use crate::auth::throttle::LoginThrottle;
@@ -372,6 +373,72 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Res
     Ok((StatusCode::OK, Json(body)).into_response())
 }
 
+/// `DELETE /api/v1/me` request (PLAN 3.2, SEC-14).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAccountRequest {
+    /// The caller's password, re-checked before the account goes away.
+    pub password: String,
+}
+
+/// `DELETE /api/v1/me` — delete the account and anonymize its history
+/// (SEC-14, PLAN 2.4).
+///
+/// The password is verified on the bounded pool exactly like login, so a stolen
+/// session alone cannot destroy an account, and a wrong guess costs the same as
+/// a wrong login. The matches stay: [`crate::jobs::delete_account`] clears
+/// `match_players.player_id` first, so the opponent's history survives with an
+/// unnamed seat where this account used to be.
+pub async fn delete_account(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Json<DeleteAccountRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = body?;
+    // SEC-5: the same outer per-IP guard as login and change-password, before
+    // any hashing or database work.
+    let now = Instant::now();
+    let ip_key = LoginThrottle::ip_key(peer.ip());
+    if let Some(wait) = lock(&state.logins).retry_after(std::slice::from_ref(&ip_key), now) {
+        return Err(retry_later(wait));
+    }
+
+    let caller = authenticate(&state, &headers).await?;
+    require_same_origin(&state, &caller, &headers)?;
+    let keys = vec![ip_key, LoginThrottle::account_key(&caller.account.username)];
+    if let Some(wait) = lock(&state.logins).retry_after(&keys[1..], now) {
+        return Err(retry_later(wait));
+    }
+
+    // SEC-4/SEC-10: bound the work before spending a hash on it.
+    if request.password.chars().count() > MAX_PASSWORD_CHARS {
+        lock(&state.logins).record_failure(&keys, Instant::now());
+        return Err(invalid_credentials());
+    }
+    let normalized = normalize_for_verify(&request.password);
+    let verified = state
+        .hashes
+        .verify(normalized, caller.account.password_hash.clone())
+        .await
+        .map_err(auth_error)?;
+    if !verified {
+        lock(&state.logins).record_failure(&keys, Instant::now());
+        return Err(invalid_credentials());
+    }
+    lock(&state.logins).record_success(&keys);
+
+    crate::jobs::delete_account(&state.store, caller.account.id)
+        .await
+        .map_err(|error| internal(&error))?;
+
+    // The session is already gone with the account, so the cookie this caller
+    // still holds now names nothing. Clearing it is the only correct answer.
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    set_cookie(&mut response, &session::clear_cookie())?;
+    Ok(response)
+}
+
 /// `POST /api/v1/ws-ticket` — a single-use upgrade ticket (SEC-7).
 pub async fn ws_ticket(
     State(state): State<AppState>,
@@ -515,8 +582,8 @@ pub async fn register(
     // SEC-4/SEC-19: reject a malformed username or password before any expensive
     // work, so an obviously bad request costs no hash and no mail.
     validate_username(&request.username).map_err(|code| ApiError::new(code, "invalid username"))?;
-    let normalized = normalize_password(&request.password)
-        .map_err(|code| ApiError::new(code, "weak password"))?;
+    let normalized = check_password_policy(&request.password)
+        .map_err(|reason| ApiError::new(reason.code(), reason.message()))?;
     let email = normalize_email(&request.email)?;
     check_mail_limits(&state, peer, &email)?;
 

@@ -110,6 +110,7 @@ async fn start_server(pool: PgPool) -> TestServer {
             max_connections_per_account: config.max_connections_per_account,
             debug_seed: Some(SEED),
             matchmaking_presets: presets(),
+            event_capacity: None,
         },
     ));
     spawn_maintenance(&host);

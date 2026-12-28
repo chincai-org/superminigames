@@ -8,7 +8,7 @@
 //!
 //! REQ: PRO-3, PRO-4, PRO-6, PRO-7, PRO-9, PRO-14, PRO-15, PRO-17, PRO-19,
 //! PRO-20, PRO-21, LOB-6, LOB-9, LOB-11, LOB-16, RND-14, SRV-1, SRV-2, SRV-3,
-//! SRV-4, SRV-5, SRV-10, SRV-11, SRV-12, SRV-14, SEC-9, PERF-7
+//! SRV-4, SRV-5, SRV-10, SRV-11, SRV-12, SRV-14, SEC-9, PERF-7, OBS-1
 
 mod support;
 
@@ -18,6 +18,7 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -40,14 +41,18 @@ use superminigames_protocol::{
 use superminigames_server::auth::password::normalize_password;
 use superminigames_server::config::Config;
 use superminigames_server::http::auth::lock;
-use superminigames_server::lobby::host::{EngineLobbyHost, GameSet, HostOptions, MatchSink};
+use superminigames_server::http::game_factories;
+use superminigames_server::lobby::host::{
+    EngineLobbyHost, GameSet, HostOptions, MatchSink, StorageMatchSink,
+};
 use superminigames_server::metrics::Metrics;
-use superminigames_server::storage::{NewAccount, PgStore};
+use superminigames_server::storage::{FinishedMatch, MatchWriter, NewAccount, PgStore};
 use superminigames_server::supervisor::Supervisor;
 use superminigames_server::ws::host::LobbyHost;
 
 use support::{
-    TestServer, client_frame, config_from_env, server_message, ws_connect, ws_try_connect,
+    TestServer, client_frame, config_from_env, https_json, server_message, ws_connect,
+    ws_try_connect,
 };
 
 /// The fixture password (SEC-4 compliant, and long enough for SEC-2).
@@ -76,8 +81,8 @@ impl RecordingSink {
 }
 
 impl MatchSink for RecordingSink {
-    fn report(&self, report: MatchReport) {
-        lock(&self.reports).push(report);
+    fn report(&self, finished: FinishedMatch) {
+        lock(&self.reports).push(finished.report);
     }
 }
 
@@ -176,6 +181,12 @@ struct Setup {
     max_live_matches: usize,
     debug_seed: Option<u64>,
     inbox_capacity: usize,
+    /// A storage writer the host persists through instead of the recording sink.
+    writer: Option<MatchWriter>,
+    /// REP-1: record replays, so the storage path carries them end to end.
+    record_replays: bool,
+    /// ARC-10: the engine's outbound event depth; `None` is the engine default.
+    event_capacity: Option<usize>,
 }
 
 impl Default for Setup {
@@ -185,6 +196,9 @@ impl Default for Setup {
             max_live_matches: 50_000,
             debug_seed: Some(SEED),
             inbox_capacity: INBOX_CAPACITY,
+            writer: None,
+            record_replays: false,
+            event_capacity: None,
         }
     }
 }
@@ -206,21 +220,27 @@ impl Harness {
             setup.max_live_matches,
             Arc::clone(&metrics),
         ));
-        let sink = Arc::new(RecordingSink::default());
+        let recording = Arc::new(RecordingSink::default());
+        // T6.1: a storage test drives the real writer through the same host.
+        let driver: Arc<dyn MatchSink> = match setup.writer {
+            Some(writer) => Arc::new(StorageMatchSink::new(writer)),
+            None => Arc::clone(&recording) as Arc<dyn MatchSink>,
+        };
         let host = Arc::new(EngineLobbyHost::with_sink(
             supervisor,
             store,
             GameSet::new(setup.factories),
             HostOptions {
                 engine: EngineOptions {
-                    record_replays: false,
+                    record_replays: setup.record_replays,
                     inbox_capacity: setup.inbox_capacity,
                 },
                 max_connections_per_account: config.max_connections_per_account,
                 debug_seed: setup.debug_seed,
                 matchmaking_presets: superminigames_server::matchmaker::presets(),
+                event_capacity: setup.event_capacity,
             },
-            Arc::clone(&sink) as Arc<dyn MatchSink>,
+            driver,
         ));
         superminigames_server::matchmaker::spawn_maintenance(&host);
         let server = TestServer::start_with_pool_and_host(
@@ -232,7 +252,7 @@ impl Harness {
         Self {
             server,
             host,
-            sink,
+            sink: recording,
             metrics,
         }
     }
@@ -710,8 +730,6 @@ async fn t_lat_5_a_game_input_records_tick_latency(pool: PgPool) {
     // TEST: T-LAT-5
     // REQ: LAT-2, OBS-3
     let harness = Harness::new(pool).await;
-    let before = harness.metrics.render();
-    let count_before = histogram_count(&before, "smg_tick_latency_seconds_count");
 
     let player = harness.account("lat5host").await;
     let mut host = harness.connect(player).await;
@@ -720,11 +738,13 @@ async fn t_lat_5_a_game_input_records_tick_latency(pool: PgPool) {
     let mut guest = harness.connect(guest_player).await;
     let _ = join_lobby(&mut guest, lobby_id).await;
     start_match(&mut host, &mut guest).await;
-    let _ = next_matching(&mut host, |message| match message {
-        ServerMessage::RoundStarting { .. } => Some(()),
+    let game = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { game_id, .. } => Some(game_id.0.clone()),
         _ => None,
     })
     .await;
+    let before = harness.metrics.render();
+    let count_before = histogram_count(&before, "smg_tick_latency_seconds_count", Some(&game));
 
     send(
         &mut host,
@@ -736,19 +756,45 @@ async fn t_lat_5_a_game_input_records_tick_latency(pool: PgPool) {
     let _ = next_game_event(&mut guest).await;
 
     let after = harness.metrics.render();
-    let count_after = histogram_count(&after, "smg_tick_latency_seconds_count");
+    let count_after = histogram_count(&after, "smg_tick_latency_seconds_count", Some(&game));
     assert_eq!(
         count_after,
         count_before + 1,
-        "LAT-2: one accepted input records exactly one observation\n{before}\n{after}"
+        "LAT-2: one accepted input records exactly one observation for {game}\n{before}\n{after}"
+    );
+    // OBS-3: the round that `RoundStarting` announced is one selection of `game`,
+    // recorded where the round actually begins.
+    assert!(
+        after.contains(&format!("smg_game_selection_total{{game=\"{game}\"}} ")),
+        "OBS-3: the round's game is counted\n{after}"
     );
 }
 
 /// Reads one histogram `_count` sample out of the Prometheus rendering.
-fn histogram_count(text: &str, name: &str) -> u64 {
-    text.lines()
-        .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
-        .unwrap_or_else(|| panic!("{name} is missing from\n{text}"))
+fn histogram_count(text: &str, name: &str, game: Option<&str>) -> u64 {
+    let mut total = 0;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix(name) else {
+            continue;
+        };
+        if let Some(game) = game {
+            let label = format!("{{game=\"{game}\"}}");
+            if !rest.starts_with(&label) {
+                continue;
+            }
+        }
+        // A labelled series continues with its label set, so the value is the
+        // line's last field whether the family carries labels or not.
+        let Some(value) = rest
+            .split_whitespace()
+            .last()
+            .and_then(|raw| raw.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        total += value;
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,6 +1178,63 @@ async fn t_pro_9_seated_players_get_the_close_reason(pool: PgPool) {
             "PRO-17: a cancelled lobby says so"
         );
     }
+}
+
+/// T-ARC-1, T-PRO-9 (ARC-10, ARC-8, PRO-17): when the engine's outbound event
+/// channel fills, the actor cancels instead of blocking, the server closes the
+/// lobby's connections with `Overload`, and the overload is counted (OBS-3).
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_arc_1_a_full_event_channel_closes_the_lobby(pool: PgPool) {
+    // TEST: T-ARC-1
+    // REQ: ARC-10, ARC-8, PRO-17, OBS-3
+    // ARC-8: one slot of room, so `StartMatch` publishes `LobbyChanged` and
+    // then `PhaseChanged` with nothing drained in between and the second send
+    // finds the channel full.
+    let harness = Harness::start(
+        &config_from_env(),
+        pool,
+        Setup {
+            event_capacity: Some(1),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let alice = harness.account("alice").await;
+    let bob = harness.account("bob").await;
+    let mut host = harness.connect(alice).await;
+    let mut guest = harness.connect(bob).await;
+    let lobby_id = host_lobby(&mut host, 3).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    // T-PRO-9: both seats are ready, so the host's `StartMatch` is the command
+    // whose event burst cannot be enqueued.
+    send(&mut host, ClientMessage::SetReady { ready: true }).await;
+    let _ = next_lobby(&mut host).await;
+    send(&mut guest, ClientMessage::SetReady { ready: true }).await;
+    let _ = next_lobby(&mut guest).await;
+    send(&mut host, ClientMessage::StartMatch).await;
+
+    for socket in [&mut host, &mut guest] {
+        let reason = next_matching(socket, |message| match message {
+            ServerMessage::LobbyClosed { reason } => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            reason,
+            superminigames_protocol::LobbyClosedReason::Overload,
+            "ARC-10: a full event channel closes the lobby as overloaded"
+        );
+    }
+
+    // ARC-10: the same pump path then removes the directory and runtime
+    // entries (MAT-3, R9); T-PRO-9 already asserts that removal.
+
+    // OBS-3: the overload is counted, once.
+    let text = harness.metrics.render();
+    assert!(
+        text.contains("smg_engine_overload_total 1"),
+        "ARC-10 must count one overload: {text}"
+    );
 }
 
 /// T-PRO-8 (PRO-17): a game that refuses a player's input tells only that
@@ -2094,6 +2197,138 @@ async fn t_perf_2_a_full_server_refuses_new_lobbies(pool: PgPool) {
     );
 }
 
+/// Reads one cumulative bucket: how many observations for `game` landed at or
+/// below the `le` bound.
+fn histogram_bucket(text: &str, game: &str, le: &str) -> u64 {
+    let prefix = format!("smg_tick_latency_seconds_bucket{{game=\"{game}\",le=\"{le}\"}}");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|rest| rest.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("no bucket {prefix} in\n{text}"))
+}
+
+// ---------------------------------------------------------------------------
+// PERF-8: a login burst cannot starve a running match
+// ---------------------------------------------------------------------------
+
+/// How many concurrent logins a test fires: far more than the default pool of
+/// eight has slots and waiters, so the excess is refused (SEC-3).
+const LOGIN_BURST: usize = 64;
+
+/// T-PERF-3 (PERF-8, SEC-3, LAT-2): while a burst of logins keeps the bounded
+/// hash pool saturated, a running match's tick latency stays inside LAT-2, and
+/// the logins the pool cannot admit are refused instead of queued.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_perf_3_a_login_burst_keeps_match_tick_latency_within_lat_2(pool: PgPool) {
+    // TEST: T-PERF-3
+    // REQ: PERF-8, SEC-3, LAT-2
+    let harness = Harness::new(pool).await;
+    let alice = harness.account("alice").await;
+    let bob = harness.account("bob").await;
+
+    let mut host = harness.connect(alice).await;
+    let mut guest = harness.connect(bob).await;
+    let lobby_id = host_lobby(&mut host, 3).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+    let game = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { game_id, .. } => Some(game_id.0.clone()),
+        _ => None,
+    })
+    .await;
+
+    // SEC-3: the whole burst at once, so the pool has more callers than slots.
+    let addr = harness.server.tls_addr;
+    let logins: Vec<_> = (0..LOGIN_BURST)
+        .map(|_| {
+            tokio::spawn(async move {
+                https_json(
+                    addr,
+                    "POST",
+                    "/api/v1/login",
+                    &[],
+                    &serde_json::json!({ "username": "alice", "password": PASSWORD }),
+                )
+                .await
+            })
+        })
+        .collect();
+
+    // PERF-8: only once the pool really is backed up does the match move, so the
+    // first moves are ticked while every hash slot is busy. The 64 admitted
+    // hashes are done long before the last move, so this proves the match ticks
+    // under saturation rather than on every single move; with five observations
+    // the p99 assertion below means all five stayed inside 1 ms.
+    let pool = Arc::clone(&harness.server.state().hashes);
+    wait_for(|| (pool.queue_depth() > 0).then_some(())).await;
+
+    let before = harness.metrics.render();
+    let count_before = histogram_count(&before, "smg_tick_latency_seconds_count", Some(&game));
+    let moves_wanted = 5;
+    for _ in 0..moves_wanted {
+        send(
+            &mut host,
+            ClientMessage::GameInput {
+                action: superminigames_core::game::GameAction(vec![MOVE]),
+            },
+        )
+        .await;
+        let payload = next_game_event(&mut guest).await;
+        assert_eq!(
+            payload.first().copied(),
+            Some(MOVE),
+            "PERF-8: a busy hash pool must not stop the match from ticking"
+        );
+    }
+    let after = harness.metrics.render();
+    let count_after = histogram_count(&after, "smg_tick_latency_seconds_count", Some(&game));
+    assert!(
+        count_after >= count_before + moves_wanted,
+        "LAT-2: every move under the burst is still ticked\n{after}"
+    );
+
+    // LAT-2: p99 <= 1 ms and p99.9 <= 5 ms over the live tick histogram.
+    let within_1ms = histogram_bucket(&after, &game, "0.001");
+    let within_5ms = histogram_bucket(&after, &game, "0.005");
+    assert!(
+        within_1ms * 100 >= count_after * 99,
+        "LAT-2: p99 must stay within 1 ms, {within_1ms} of {count_after} observations\n{after}"
+    );
+    assert!(
+        within_5ms * 1_000 >= count_after * 999,
+        "LAT-2: p99.9 must stay within 5 ms, {within_5ms} of {count_after} observations\n{after}"
+    );
+
+    // SEC-3: every login either got through or was refused, none queued forever.
+    let mut accepted = 0;
+    let mut refused = 0;
+    for login in logins {
+        let response = login
+            .await
+            .expect("the login task joins")
+            .expect("a login request");
+        if response.status == 200 {
+            accepted += 1;
+        } else {
+            assert_eq!(
+                response.status,
+                503,
+                "SEC-3: a refused login must be `ServerBusy`, body: {}",
+                response.body_text()
+            );
+            refused += 1;
+        }
+    }
+    assert!(
+        accepted > 0,
+        "SEC-3: the pool must still admit logins while the match runs"
+    );
+    assert!(
+        refused > 0,
+        "SEC-3: {LOGIN_BURST} concurrent logins must exceed the pool and be refused"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // SEC-9: connection caps
 // ---------------------------------------------------------------------------
@@ -2179,4 +2414,367 @@ async fn sec_9_connection_caps_are_refused_before_any_engine_command(pool: PgPoo
     );
     drop(third);
     drop(first);
+}
+
+/// The shipped registration list, not a copy of it: all five M5 game crates are
+/// registered, none twice, and the registry sorts by `GameId`.
+///
+/// Section 22.8 has no `T-WSP-*` check for server registration — `T-WSP-1` and
+/// `T-WSP-2` are the dependency rules and crate isolation — so this test carries
+/// requirement ids only, like the other `REQ:`-tagged tests in this file.
+///
+/// REQ: WSP-4 (the binary registers every game crate), GME-1 (the five ids)
+#[test]
+fn wsp_4_the_binary_registers_every_game_crate() {
+    let ids = GameSet::new(game_factories()).game_ids();
+    assert_eq!(
+        ids,
+        ["checkers", "chess", "doushouqi", "shogi", "xiangqi"],
+        "WSP-4/GME-1: every game crate is registered and none is dropped as a duplicate"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// STO-6: storage is never in the match path
+// ---------------------------------------------------------------------------
+
+/// T-STO-1 (STO-6): a match whose storage backend is down still runs to the end,
+/// and its report stays queued for the retry loop instead of being lost.
+///
+/// The writer is spawned over a pool whose connection is refused, so every write
+/// fails the way an outage fails. Nothing in the lobby path awaits it: the
+/// clients still receive `MatchFinished`, and `pending()` still counts the report
+/// the writer is retrying.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_sto_1_a_match_completes_while_the_database_is_down(pool: PgPool) {
+    // TEST: T-STO-1
+    // REQ: STO-6
+    let unreachable = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(50))
+        .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+        .expect("the dead pool is built without connecting");
+    let writer: MatchWriter = superminigames_server::storage::queue::spawn(unreachable);
+    let harness = Harness::start(
+        &config_from_env(),
+        pool,
+        Setup {
+            factories: vec![quick_game],
+            writer: Some(writer.clone()),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let alice = harness.account("alice").await;
+    let bob = harness.account("bob").await;
+    let mut host = harness.connect(alice).await;
+    let mut guest = harness.connect(bob).await;
+    let lobby_id = host_lobby(&mut host, 1).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    send(
+        &mut host,
+        ClientMessage::GameInput {
+            action: superminigames_core::game::GameAction(vec![MOVE]),
+        },
+    )
+    .await;
+
+    // STO-6: the match finished even though no report could be written.
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::MatchFinished { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // STO-6: the report is still queued, so the writer keeps retrying it.
+    wait_for(|| (writer.pending() > 0).then_some(())).await;
+    assert_eq!(
+        writer.pending(),
+        1,
+        "STO-6: the report waits for the database instead of being dropped"
+    );
+    assert!(
+        harness.sink.reports().is_empty(),
+        "the recording sink is not the one this host reports through"
+    );
+}
+
+/// T-STO-3 (STO-3, REP-1): with recording on, the replay the engine records
+/// travels through the report and lands in `replay_logs`; with it off, nothing
+/// is written.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_sto_3_a_recorded_replay_reaches_the_database(pool: PgPool) {
+    // TEST: T-STO-3
+    // REQ: STO-3
+    let store = PgStore::new(pool.clone());
+    let writer = superminigames_server::storage::queue::spawn(store.pool().clone());
+    let harness = Harness::start(
+        &config_from_env(),
+        pool,
+        Setup {
+            factories: vec![quick_game],
+            writer: Some(writer.clone()),
+            record_replays: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let alice = harness.account("alice").await;
+    let bob = harness.account("bob").await;
+    let mut host = harness.connect(alice).await;
+    let mut guest = harness.connect(bob).await;
+    let lobby_id = host_lobby(&mut host, 1).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    send(
+        &mut host,
+        ClientMessage::GameInput {
+            action: superminigames_core::game::GameAction(vec![MOVE]),
+        },
+    )
+    .await;
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::MatchFinished { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // STO-6 keeps the write off the match path, so the row appears once the
+    // writer gets to it.
+    let count = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM replay_logs"#,)
+                .fetch_one(store.pool())
+                .await
+                .expect("the replay table is readable");
+            if count > 0 {
+                break count;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("STO-3: the recorded replay reaches the database");
+    assert_eq!(count, 1, "STO-3: one round, one replay");
+}
+// ---------------------------------------------------------------------------
+// OBS-1: every match log line carries both correlation ids
+// ---------------------------------------------------------------------------
+
+/// The one global subscriber the OBS-1 test installs.
+///
+/// `tracing` allows a single global subscriber per process and the engine actor
+/// runs on its own task, so a thread-local one would never see its events. The
+/// buffer is shared and each test clears it before it acts.
+static CAPTURED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Install the capturing subscriber once, then answer every later call.
+fn install_capture() {
+    use std::sync::Once;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    /// Writes every formatted record into [`CAPTURED`].
+    struct Buffer;
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&CAPTURED).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Buffer {
+        type Writer = Buffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            Buffer
+        }
+    }
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Buffer)
+            // OBS-1 covers spans as well as events, so a span's own fields are
+            // recorded when it is created and when a record is scoped inside it.
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+}
+
+/// Everything captured since the last call, as text.
+fn take_capture() -> String {
+    let bytes = std::mem::take(&mut *lock(&CAPTURED));
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// T-OBS-1 (OBS-1): every span and every event a match produces carries both
+/// `match_id` and `lobby_id`, so a log line from one match can be followed
+/// without guessing which lobby it came from.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_obs_1_every_match_log_carries_both_correlation_ids(pool: PgPool) {
+    // TEST: T-OBS-1
+    // REQ: OBS-1
+    install_capture();
+    let harness = Harness::new(pool).await;
+
+    let player = harness.account("obs1host").await;
+    let mut host = harness.connect(player).await;
+    let lobby_id = host_lobby(&mut host, 3).await;
+    let guest_player = harness.account("obs1guest").await;
+    let mut guest = harness.connect(guest_player).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+    // The round has to be running before an input can be accepted, so wait for
+    // the announcement the same way the LAT-2 test does.
+    let _ = next_matching(&mut host, |message| match message {
+        ServerMessage::RoundStarting { game_id, .. } => Some(game_id.0),
+        _ => None,
+    })
+    .await;
+
+    // One accepted input, then the round that answers it.
+    send(
+        &mut host,
+        ClientMessage::GameInput {
+            action: superminigames_core::game::GameAction(vec![MOVE]),
+        },
+    )
+    .await;
+    let _ = next_game_event(&mut guest).await;
+
+    let captured = take_capture();
+    assert!(
+        !captured.is_empty(),
+        "the lobby and the match must log something to assert on"
+    );
+
+    // Other tests in this binary log into the same buffer, so every assertion
+    // below is scoped to this lobby's own id first.
+    let ours: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.contains(&format!("lobby_id={}", lobby_id.0)))
+        .collect();
+    assert!(
+        !ours.is_empty(),
+        "OBS-1: this lobby logged nothing with its id: {captured}"
+    );
+
+    // The engine's span is the scope of one match, and it names both ids.
+    let span_line = ours
+        .iter()
+        .find(|line| line.contains("match{"))
+        .unwrap_or_else(|| panic!("OBS-1: no engine span for this lobby: {ours:?}"));
+    let recorded_match_id = span_line
+        .split("match_id=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the span has no match_id: {span_line}"));
+    assert!(
+        recorded_match_id.parse::<Uuid>().is_ok(),
+        "OBS-1: the span's match_id is the match's uuid: {recorded_match_id}"
+    );
+
+    // Every one of our lines that names a match names the lobby too, and only
+    // this match. `tracing` prints a span scope as `name{fields}: ` before the
+    // message, so an event recorded inside the match span inherits both.
+    let mut correlated = 0;
+    for line in &ours {
+        if !line.contains("match_id=") {
+            continue;
+        }
+        correlated += 1;
+        assert!(
+            line.contains(&format!("match_id={recorded_match_id}")),
+            "OBS-1: a line names another match: {line}"
+        );
+    }
+    assert!(
+        correlated > 0,
+        "no correlated log line was captured:\n{captured}"
+    );
+}
+
+/// T-PRO-13 (PRO-22, RND-15): at the start of every slot, including round 0,
+/// the server sends `RoundCountdown` with `starts_in_secs = ROUND_BREAK`
+/// before `RoundStarting`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn t_pro_13_every_slot_is_preceded_by_its_countdown(pool: PgPool) {
+    // TEST: T-PRO-13
+    // REQ: PRO-22, RND-15
+    let harness = Harness::start(
+        &config_from_env(),
+        pool,
+        Setup {
+            factories: vec![quick_game],
+            ..Setup::default()
+        },
+    )
+    .await;
+    let alice = harness.account("alice").await;
+    let bob = harness.account("bob").await;
+    let mut host = harness.connect(alice).await;
+    let mut guest = harness.connect(bob).await;
+    let lobby_id = host_lobby(&mut host, 2).await;
+    let _ = join_lobby(&mut guest, lobby_id).await;
+    start_match(&mut host, &mut guest).await;
+
+    for expected in 0..2u32 {
+        for socket in [&mut host, &mut guest] {
+            let countdown = next_matching(socket, |message| match message {
+                ServerMessage::RoundCountdown {
+                    round_index,
+                    starts_in_secs,
+                } => Some((round_index, starts_in_secs)),
+                _ => None,
+            })
+            .await;
+            assert_eq!(
+                countdown.1,
+                superminigames_engine::actor::ROUND_BREAK.as_secs(),
+                "PRO-22: starts_in_secs is ROUND_BREAK"
+            );
+            assert_eq!(
+                countdown.0, expected,
+                "PRO-22: the countdown names the slot that then starts"
+            );
+            let started = next_matching(socket, |message| match message {
+                ServerMessage::RoundStarting { round_index, .. } => Some(round_index),
+                _ => None,
+            })
+            .await;
+            assert_eq!(
+                started, expected,
+                "PRO-22, RND-15: `RoundStarting` follows its countdown, slot 0 included"
+            );
+        }
+        if expected == 0 {
+            // Finish slot 0 so the next slot's countdown follows.
+            send(
+                &mut host,
+                ClientMessage::GameInput {
+                    action: superminigames_core::game::GameAction(vec![MOVE]),
+                },
+            )
+            .await;
+            let _ = next_game_event(&mut guest).await;
+        }
+    }
 }

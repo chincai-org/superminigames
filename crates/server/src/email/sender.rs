@@ -34,16 +34,17 @@ pub struct OutboundMail {
 
 /// Why a delivery failed.
 ///
-/// The variants carry the transport's own message and never the recipient's
-/// address, so a log line made from this cannot leak an address (SEC-14).
+/// The transport variant carries no raw SMTP response: a server can echo the
+/// `RCPT TO` address there, which SEC-14 forbids in logs. Callers log only the
+/// failure kind.
 #[derive(Debug, thiserror::Error)]
 pub enum EmailError {
     /// The message could not be built from its fields.
     #[error("the mail message is malformed: {0}")]
     Message(String),
     /// The SMTP transport could not deliver the message.
-    #[error("the mail transport failed: {0}")]
-    Transport(String),
+    #[error("the mail transport failed")]
+    Transport,
 }
 
 /// Deliver one message (T3.8).
@@ -103,7 +104,7 @@ impl EmailSender for SmtpSender {
                 .send(email)
                 .await
                 .map(|_| ())
-                .map_err(|error| EmailError::Transport(error.to_string()))
+                .map_err(|_error| EmailError::Transport)
         })
     }
 }

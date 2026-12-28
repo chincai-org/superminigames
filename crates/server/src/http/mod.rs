@@ -10,16 +10,20 @@ pub mod error;
 pub mod health;
 pub mod history;
 pub mod password;
+pub mod redirect;
+pub mod web;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::extract::{OriginalUri, State};
+use axum::http::Method;
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
 use axum::middleware::map_response;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::auth::password::{HashPool, PasswordHasher};
@@ -32,12 +36,13 @@ use crate::error::ServerError;
 use crate::limits::{
     ConnectionCap, FAILED_JOIN, LOGIN_BACKOFF, MAIL_PER_ADDRESS, MAIL_PER_IP, RateLimiter,
 };
-use crate::lobby::host::{EngineLobbyHost, GameSet, HostOptions, TracingMatchSink};
+use crate::lobby::host::{EngineLobbyHost, GameSet, HostOptions, StorageMatchSink};
 use crate::metrics::Metrics;
-use crate::storage::PgStore;
+use crate::storage::{MatchWriter, PgStore};
 use crate::supervisor::Supervisor;
 use crate::ws::host::LobbyHost;
 use crate::ws::upgrade;
+use superminigames_core::game::GameFactory;
 use superminigames_engine::actor::{EngineOptions, INBOX_CAPACITY};
 
 /// Shared state handed to every handler (PLAN 1.3).
@@ -74,6 +79,11 @@ pub struct AppState {
     pub join_ips: Arc<Mutex<RateLimiter>>,
     /// The lobby layer behind `/ws` (SRV-11, T3.4, T3.5).
     pub host: Arc<dyn LobbyHost>,
+    /// The bounded match writer, when this process owns one (STO-6, PLAN 1.7).
+    ///
+    /// Readiness reads its backlog; the tests that inject their own lobby host
+    /// have no writer of their own, so this is optional.
+    pub reports: Option<MatchWriter>,
 }
 
 /// Build the shared state (PLAN 1.3).
@@ -112,6 +122,22 @@ pub fn build_state_with_email(
     build_state_inner(config, store, email, None)
 }
 
+/// Every game crate this binary serves, in registration order (WSP-4, GME-1).
+///
+/// A function rather than a `vec!` inside [`platform_host`] so the wiring test
+/// pins the shipped list instead of a copy of it. Registration order does not
+/// matter to the engine: [`GameRegistry`](superminigames_engine::registry::GameRegistry)
+/// sorts by `GameId` (TYP-2).
+pub fn game_factories() -> Vec<GameFactory> {
+    vec![
+        superminigames_games_chess::create,
+        superminigames_games_checkers::create,
+        superminigames_games_xiangqi::create,
+        superminigames_games_shogi::create,
+        superminigames_games_doushouqi::create,
+    ]
+}
+
 /// Build the lobby layer a live server runs (SRV-1, T3.5, WSP-4).
 ///
 /// M4 registers chess; M5 adds the remaining four game crates to the same list.
@@ -122,24 +148,26 @@ fn platform_host(
     config: Arc<Config>,
     store: PgStore,
     supervisor: Arc<Supervisor>,
+    writer: MatchWriter,
 ) -> Arc<dyn LobbyHost> {
     let options = HostOptions {
-        // REP-3: replays stay off until a later milestone persists them.
+        // REP-3, STO-3: replay recording is off unless the operator enables it.
         engine: EngineOptions {
-            record_replays: false,
+            record_replays: config.record_replays,
             inbox_capacity: INBOX_CAPACITY,
         },
         max_connections_per_account: config.max_connections_per_account,
         debug_seed: None,
         matchmaking_presets: crate::matchmaker::presets(),
+        event_capacity: None,
     };
     let host = Arc::new(EngineLobbyHost::with_sink(
         supervisor,
         store,
         // WSP-4: every game crate this build serves, registered by factory.
-        GameSet::new(vec![superminigames_games_chess::create]),
+        GameSet::new(game_factories()),
         options,
-        Arc::new(TracingMatchSink),
+        Arc::new(StorageMatchSink::new(writer)),
     ));
     crate::matchmaker::spawn_maintenance(&host);
     host
@@ -191,9 +219,23 @@ fn build_state_inner(
         pepper,
     )?);
     let hashes = Arc::new(HashPool::new(hasher, config.hash_pool_size));
-    let host = match host {
-        Some(host) => host,
-        None => platform_host(Arc::clone(&config), store.clone(), Arc::clone(&supervisor)),
+    // OBS-3, SEC-3: expose the hash-pool queue depth on the internal listener.
+    metrics.bind_hash_pool(Arc::clone(&hashes));
+    // T6.1, STO-6: finished matches leave the match path through this bounded
+    // queue; a database outage backs it up instead of stalling a match. The
+    // handle is kept in the state so `/readyz` can read the backlog (PLAN 1.7).
+    let (host, reports) = match host {
+        Some(host) => (host, None),
+        None => {
+            let writer = crate::storage::queue::spawn(store.pool().clone());
+            let host = platform_host(
+                Arc::clone(&config),
+                store.clone(),
+                Arc::clone(&supervisor),
+                writer.clone(),
+            );
+            (host, Some(writer))
+        }
     };
 
     Ok(AppState {
@@ -216,6 +258,7 @@ fn build_state_inner(
         connections: Arc::new(ConnectionCap::new()),
         join_ips: Arc::new(Mutex::new(RateLimiter::new(FAILED_JOIN))),
         host,
+        reports,
     })
 }
 
@@ -227,8 +270,9 @@ pub fn api_router(state: AppState) -> Router {
         .merge(auth_routes())
         .merge(account_routes())
         .merge(password_routes())
+        .merge(history_routes())
         .merge(gateway_routes())
-        .fallback(not_found)
+        .fallback(public_fallback)
         .layer(map_response(add_hsts))
         .with_state(state)
 }
@@ -239,7 +283,7 @@ fn auth_routes() -> Router<AppState> {
         .route("/api/v1/login", post(auth::login))
         .route("/api/v1/logout", post(auth::logout))
         .route("/api/v1/logout-all", post(auth::logout_all))
-        .route("/api/v1/me", get(auth::me))
+        .route("/api/v1/me", get(auth::me).delete(auth::delete_account))
         .route("/api/v1/ws-ticket", post(auth::ws_ticket))
         // SEC-10: cap the JSON body before `serde_json` grows a buffer for it.
         .layer(DefaultBodyLimit::max(auth::MAX_BODY_BYTES))
@@ -267,6 +311,17 @@ fn password_routes() -> Router<AppState> {
         .layer(map_response(add_no_store))
 }
 
+/// The read-only match history routes (T6.2, PLAN 3.2).
+///
+/// Both are session routes and both are uncacheable: a match list is per
+/// account, so a shared cache must never hold one (PLAN 3.1).
+fn history_routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/me/matches", get(history::list_matches))
+        .route("/api/v1/matches/{match_id}", get(history::match_detail))
+        .layer(map_response(add_no_store))
+}
+
 /// The WebSocket gateway route (T3.4, PLAN 3.2).
 ///
 /// No body limit or no-store layer: an upgrade carries no body, and SEC-7's
@@ -285,8 +340,22 @@ pub fn internal_router(state: AppState) -> Router {
 }
 
 /// Every path that has no route is a bare 404 (T3.2).
-async fn not_found() -> StatusCode {
-    StatusCode::NOT_FOUND
+async fn public_fallback(
+    State(state): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let head = match method {
+        Method::GET => false,
+        Method::HEAD => true,
+        _ => return not_found(),
+    };
+    web::serve(&state, head, uri.path()).await
+}
+
+/// Every path that has no route is a bare 404 (T3.2).
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
 }
 
 /// Add `Strict-Transport-Security` to every public response (SEC-1).

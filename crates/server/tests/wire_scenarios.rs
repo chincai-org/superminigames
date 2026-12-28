@@ -85,6 +85,7 @@ async fn start_wire_server(pool: PgPool, factory: GameFactory) -> TestServer {
             max_connections_per_account: config.max_connections_per_account,
             debug_seed: Some(SEED),
             matchmaking_presets: presets(),
+            event_capacity: None,
         },
     ));
     spawn_maintenance(&host);

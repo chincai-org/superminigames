@@ -142,6 +142,40 @@ pub fn is_breached(normalized: &str) -> bool {
     })
 }
 
+/// Why a password was rejected by the SEC-4 policy.
+///
+/// Kept separate from [`ErrorCode`] so the HTTP layer can tell the player which
+/// rule failed without adding a wire code: SEC-4 has no composition rules, so
+/// the only conditions are length and the breached list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordPolicyError {
+    /// Fewer than [`MIN_PASSWORD_CHARS`] scalar values.
+    TooShort,
+    /// More than [`MAX_PASSWORD_CHARS`] scalar values.
+    TooLong,
+    /// Appears on the embedded breach list (SEC-4).
+    Breached,
+}
+
+impl PasswordPolicyError {
+    /// The wire code a client branches on (PRO-8). Every policy failure is
+    /// still `weak_password`.
+    pub const fn code(self) -> ErrorCode {
+        ErrorCode::WeakPassword
+    }
+
+    /// Human-readable text that names the unmet rule (SEC-4).
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::TooShort => "Password must be at least 10 characters — add more characters.",
+            Self::TooLong => "Password must be at most 128 characters — shorten it.",
+            Self::Breached => {
+                "This password appears in a known data breach. Choose a different one — a longer, unique phrase works best."
+            }
+        }
+    }
+}
+
 /// Apply the password policy and return the NFKC-normalized form (SEC-4).
 ///
 /// The bounds are counted in Unicode scalar values, not bytes, so a 10-character
@@ -151,24 +185,39 @@ pub fn is_breached(normalized: &str) -> bool {
 /// checking only the input would let a short input normalize into a much longer
 /// key, and checking only the output would reject a valid 128-character secret
 /// that happens to expand.
-pub fn normalize_password(password: &str) -> Result<String, ErrorCode> {
+pub fn check_password_policy(password: &str) -> Result<String, PasswordPolicyError> {
     let input_chars = password.chars().count();
-    if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&input_chars) {
-        return Err(ErrorCode::WeakPassword);
+    if input_chars < MIN_PASSWORD_CHARS {
+        return Err(PasswordPolicyError::TooShort);
+    }
+    if input_chars > MAX_PASSWORD_CHARS {
+        return Err(PasswordPolicyError::TooLong);
     }
 
     let normalized: String = password.nfkc().collect();
     let normalized_chars = normalized.chars().count();
-    if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&normalized_chars) {
-        return Err(ErrorCode::WeakPassword);
+    if normalized_chars < MIN_PASSWORD_CHARS {
+        return Err(PasswordPolicyError::TooShort);
+    }
+    if normalized_chars > MAX_PASSWORD_CHARS {
+        return Err(PasswordPolicyError::TooLong);
     }
     // SEC-4: a breached password is rejected like any other weak one. The
     // check runs on the normalized form, so a compatibility spelling cannot
     // slip past it.
     if is_breached(&normalized) {
-        return Err(ErrorCode::WeakPassword);
+        return Err(PasswordPolicyError::Breached);
     }
     Ok(normalized)
+}
+
+/// Apply the password policy, collapsing every failure to `weak_password`.
+///
+/// Used by the pure policy tests and the `auth_input` fuzz target (VER-21);
+/// HTTP handlers call [`check_password_policy`] so their message can name the
+/// unmet rule.
+pub fn normalize_password(password: &str) -> Result<String, ErrorCode> {
+    check_password_policy(password).map_err(PasswordPolicyError::code)
 }
 /// NFKC-normalize a password for *verification*, without the policy (SEC-4).
 ///
@@ -305,6 +354,10 @@ pub struct HashPool {
     hasher: Arc<PasswordHasher>,
     slots: Arc<Semaphore>,
     admission: Arc<Semaphore>,
+    /// Concurrent hashes the pool allows (SEC-3).
+    size: usize,
+    /// Hashes admitted at once: running plus waiting (SEC-3).
+    admission_capacity: usize,
     /// Jobs finished since startup (OBS/T-SEC-4: proves a dummy hash ran).
     completed: Arc<AtomicU64>,
 }
@@ -320,6 +373,8 @@ impl HashPool {
             hasher,
             slots: Arc::new(Semaphore::new(size)),
             admission: Arc::new(Semaphore::new(size.saturating_mul(2))),
+            size,
+            admission_capacity: size.saturating_mul(2),
             completed: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -335,6 +390,17 @@ impl HashPool {
     /// counter is hard evidence where a wall-clock comparison would be flaky.
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Acquire)
+    }
+
+    /// Hashes waiting for a slot right now (OBS-3, SEC-3).
+    ///
+    /// Derived from the two semaphores rather than from a separate counter: a
+    /// waiting job holds an admission permit but no slot, so the difference is
+    /// exactly the queue depth and it cannot drift from the real state.
+    pub fn queue_depth(&self) -> usize {
+        let admitted = self.admission_capacity - self.admission.available_permits();
+        let running = self.size - self.slots.available_permits();
+        admitted.saturating_sub(running)
     }
 
     /// Hash `normalized` on the blocking pool (SEC-3).

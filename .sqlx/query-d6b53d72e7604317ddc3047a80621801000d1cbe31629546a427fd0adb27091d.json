@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seat, participated, place, points, disqualification, forfeited,\n                          removed_this_round\n                   FROM round_results\n                   WHERE match_id = $1 AND round_index = $2\n                   ORDER BY seat",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seat",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "seat"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "participated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "participated"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "place",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "place"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "points",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "points"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "disqualification",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "disqualification"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "forfeited",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "forfeited"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "removed_this_round",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "removed_this_round"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "d6b53d72e7604317ddc3047a80621801000d1cbe31629546a427fd0adb27091d"
+}

@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT round_index, game_id, status, skip_reason, attempts\n               FROM rounds\n               WHERE match_id = $1\n               ORDER BY round_index",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "round_index",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "rounds",
+            "name": "round_index"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "game_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rounds",
+            "name": "game_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rounds",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "skip_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rounds",
+            "name": "skip_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempts",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "rounds",
+            "name": "attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "0b307b2bb42dab3bd5425cfe57af45e1b2c591d1315bd83d7d567a5a6ccb7d42"
+}

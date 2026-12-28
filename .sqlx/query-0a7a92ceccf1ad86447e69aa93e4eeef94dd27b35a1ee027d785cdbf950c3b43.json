@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO round_results (match_id, round_index, seat, participated,\n                              place, points, disqualification, forfeited, removed_this_round)\n                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2",
+        "Int2",
+        "Bool",
+        "Int2",
+        "Int2",
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0a7a92ceccf1ad86447e69aa93e4eeef94dd27b35a1ee027d785cdbf950c3b43"
+}

@@ -17,8 +17,8 @@ use chrono::Utc;
 use sqlx::PgPool;
 use superminigames_server::auth::AuthError;
 use superminigames_server::auth::password::{
-    HashPool, MAX_PASSWORD_CHARS, PasswordHasher, normalize_for_verify, normalize_password,
-    validate_username,
+    HashPool, MAX_PASSWORD_CHARS, PasswordHasher, PasswordPolicyError, check_password_policy,
+    normalize_for_verify, normalize_password, validate_username,
 };
 use superminigames_server::auth::session::{self, SESSION_COOKIE};
 use superminigames_server::auth::throttle::LoginThrottle;
@@ -152,6 +152,33 @@ fn t_sec_4_the_password_policy_is_length_only_and_nfkc_stable() {
             "{username} is invalid"
         );
     }
+}
+
+/// SEC-4: the policy names the unmet condition (length or breach) so the HTTP
+/// handler can tell the player what to change; there are no composition rules.
+// REQ: SEC-4
+#[test]
+fn t_sec_4_the_policy_names_the_unmet_rule() {
+    assert_eq!(
+        check_password_policy(&"a".repeat(9)),
+        Err(PasswordPolicyError::TooShort)
+    );
+    assert_eq!(
+        check_password_policy(&"a".repeat(MAX_PASSWORD_CHARS + 1)),
+        Err(PasswordPolicyError::TooLong)
+    );
+    assert_eq!(
+        check_password_policy("password123"),
+        Err(PasswordPolicyError::Breached)
+    );
+    assert!(check_password_policy("a brand new longer passphrase").is_ok());
+    assert_eq!(
+        PasswordPolicyError::TooShort.code(),
+        superminigames_protocol::ErrorCode::WeakPassword
+    );
+    assert!(PasswordPolicyError::TooShort.message().contains("10"));
+    assert!(PasswordPolicyError::TooLong.message().contains("128"));
+    assert!(PasswordPolicyError::Breached.message().contains("breach"));
 }
 
 /// SEC-3/PERF-8: the pool hands its permits back, so a small pool keeps serving.

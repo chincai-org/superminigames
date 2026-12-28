@@ -14,11 +14,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 use superminigames_core::config::{MatchConfig, SettingsUpdate};
-use superminigames_core::ids::{LobbyId, MatchId, Player, PlayerId, Visibility};
+use superminigames_core::ids::{GameId, LobbyId, MatchId, Player, PlayerId, Visibility};
 use superminigames_logic::phase::{Phase, PhaseTrigger, next_phase};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use crate::error::{EngineError, InputError, LobbyError};
 use crate::lobby::{LOBBY_IDLE_TIMEOUT, Lobby};
@@ -163,8 +164,9 @@ fn closed_event_stream() -> mpsc::Receiver<EngineEvent> {
 /// LAT-3: an implementation MUST be cheap and MUST NOT perform I/O or block;
 /// the server records one atomic histogram observation.
 pub trait TickObserver: Send + Sync {
-    /// Records one measured interval.
-    fn observe(&self, elapsed: Duration);
+    /// Records one measured interval of `game`, so the server can keep the
+    /// p99 separable per game (OBS-3, LAT-2).
+    fn observe(&self, game: &GameId, elapsed: Duration);
 }
 
 /// One inbox item: a command and the channel its result returns on (ARC-2).
@@ -196,7 +198,23 @@ pub fn spawn_engine_observed(
     init: EngineInit,
     tick_observer: Option<Arc<dyn TickObserver>>,
 ) -> Result<EngineHandle, LobbyError> {
-    spawn_engine_inner(init, DEFAULT_EVENT_CAPACITY, tick_observer)
+    spawn_engine_observed_with_event_capacity(init, DEFAULT_EVENT_CAPACITY, tick_observer)
+}
+
+/// [`spawn_engine_observed`] with an explicit outbound event capacity (ARC-8,
+/// ARC-10).
+///
+/// Normally the capacity is [`DEFAULT_EVENT_CAPACITY`]; tests set a tiny value
+/// so one synchronous burst of events fills the channel and the actor takes the
+/// overload path. It is here, next to the other spawn entry points, instead of
+/// in `EngineOptions` because `section 3` fixes that shape.
+#[doc(hidden)]
+pub fn spawn_engine_observed_with_event_capacity(
+    init: EngineInit,
+    event_capacity: usize,
+    tick_observer: Option<Arc<dyn TickObserver>>,
+) -> Result<EngineHandle, LobbyError> {
+    spawn_engine_inner(init, event_capacity, tick_observer)
 }
 
 /// [`spawn_engine`] with an explicit outbound event capacity (ARC-8, ARC-10).
@@ -208,7 +226,7 @@ pub fn spawn_engine_with_event_capacity(
     init: EngineInit,
     event_capacity: usize,
 ) -> Result<EngineHandle, LobbyError> {
-    spawn_engine_inner(init, event_capacity, None)
+    spawn_engine_observed_with_event_capacity(init, event_capacity, None)
 }
 
 fn spawn_engine_inner(
@@ -277,7 +295,14 @@ fn spawn_engine_inner(
         left_mid_match: false,
         tick_observer,
     };
-    let _task = tokio::spawn(actor.run(receiver));
+    // OBS-1: the actor task is the scope of one match, so its span carries both
+    // correlation ids and every event logged from inside it inherits them.
+    let span = tracing::info_span!(
+        "match",
+        match_id = %match_id.0,
+        lobby_id = %lobby_id.0
+    );
+    let _task = tokio::spawn(actor.run(receiver).instrument(span));
     Ok(EngineHandle {
         inbox,
         events: Some(event_stream),
@@ -380,7 +405,12 @@ impl Actor {
         if !self.lobby.expire_if_idle(Instant::now()) {
             return false;
         }
-        tracing::debug!(host = ?self.host, "lobby expired while idle (LOB-16)");
+        tracing::debug!(
+            match_id = %self.match_id.0,
+            lobby_id = %self.lobby_id.0,
+            host = ?self.host,
+            "lobby expired while idle (LOB-16)"
+        );
         // LOB-16, DEC-71: the timeout is a table trigger, not a direct write.
         self.advance(PhaseTrigger::IdleTimeout).is_ok()
     }
@@ -511,6 +541,19 @@ impl Actor {
                 self.cancel_match();
                 return;
             }
+            // RND-15: every slot's Starting phase begins with `ROUND_BREAK`,
+            // including slot 0 (the match-start countdown). Connection events
+            // keep updating presence during the wait; the presence snapshot
+            // (RND-1) is taken in `run_slot` when the wait ends.
+            self.publish(EngineEvent::SlotStarting { round_index });
+            self.run_round_break(inbox).await;
+            if self.overloaded {
+                return;
+            }
+            if self.phase != Phase::Starting {
+                // LOB-17: a `Leave` during the wait ended the match.
+                return;
+            }
             if !self.run_slot(inbox, round_index).await {
                 return;
             }
@@ -519,16 +562,8 @@ impl Actor {
             }
             if self.phase == Phase::RoundFinished && self.rounds.len() < self.config.rounds as usize
             {
-                // RND-15: the break is part of `RoundFinished`; the next slot's
-                // presence snapshot is taken when it ends (RND-1).
-                self.run_round_break(inbox).await;
-                if self.overloaded {
-                    return;
-                }
-                if self.phase != Phase::RoundFinished {
-                    // LOB-17: a `Leave` during the break ended the match.
-                    return;
-                }
+                // RND-10: slots remain, so go back to Starting; the next loop
+                // iteration announces the slot and waits the break.
                 let _ = self.advance(PhaseTrigger::MoreSlotsRemain);
             }
             if self.overloaded {
@@ -578,7 +613,12 @@ impl Actor {
             PhaseTrigger::Overload
         };
         if self.advance(trigger).is_err() {
-            tracing::warn!(phase = ?self.phase, "no section 12.1 transition to Cancelled");
+            tracing::warn!(
+                match_id = %self.match_id.0,
+                lobby_id = %self.lobby_id.0,
+                phase = ?self.phase,
+                "no section 12.1 transition to Cancelled"
+            );
         }
     }
 
@@ -656,11 +696,11 @@ impl Actor {
         self.publish_report();
     }
 
-    /// RND-15: waits `ROUND_BREAK` between two slots, applying presence and
-    /// `Leave` commands as they arrive.
+    /// RND-15: waits `ROUND_BREAK` at the start of every slot (including the
+    /// first), applying presence and `Leave` commands as they arrive.
     ///
-    /// The break ends early when a `Leave` ends the match, so the caller checks
-    /// the phase before starting the next slot.
+    /// The wait ends early when a `Leave` ends the match, so the caller checks
+    /// the phase before running the slot.
     async fn run_round_break(&mut self, inbox: &mut mpsc::Receiver<Envelope>) {
         let due = tokio::time::sleep(ROUND_BREAK);
         tokio::pin!(due);
@@ -690,7 +730,7 @@ impl Actor {
                         _ => Err(EngineError::Lobby(LobbyError::WrongState)),
                     };
                     let _ = envelope.reply.send(result);
-                    if self.overloaded || (leave && self.phase != Phase::RoundFinished) {
+                    if self.overloaded || (leave && self.phase != Phase::Starting) {
                         return;
                     }
                 }
@@ -898,6 +938,9 @@ impl Actor {
                 // `handle_round_command` is called straight from the dequeue, so
                 // its entry is that instant.
                 let dequeued_at = Instant::now();
+                // OBS-3: the round's game labels the observation. The events are
+                // queued, so the interval closes here. The id is borrowed from the
+                // runner, not cloned: the runner is only taken once the round ends.
                 let step = match self.runner.as_mut() {
                     Some(runner) => runner.submit_input(received_at, player, action, lag_credit_ms),
                     None => return Err(EngineError::Input(InputError::NotInRound)),
@@ -906,8 +949,10 @@ impl Actor {
                     Ok(step) => {
                         self.publish_round_events(round_index, step.events);
                         // The events are queued, so the interval closes here.
-                        if let Some(observer) = self.tick_observer.as_ref() {
-                            observer.observe(dequeued_at.elapsed());
+                        if let (Some(observer), Some(runner)) =
+                            (self.tick_observer.as_ref(), self.runner.as_ref())
+                        {
+                            observer.observe(runner.game_id(), dequeued_at.elapsed());
                         }
                         Ok(())
                     }
@@ -1331,10 +1376,20 @@ impl Actor {
         if matches!(self.phase, Phase::MatchFinished | Phase::Cancelled) {
             return;
         }
-        tracing::warn!(host = ?self.host, "engine event channel full; cancelling (ARC-10)");
+        tracing::warn!(
+            match_id = %self.match_id.0,
+            lobby_id = %self.lobby_id.0,
+            host = ?self.host,
+            "engine event channel full; cancelling (ARC-10)"
+        );
         // DEC-71: overload is a section 12.1 row, not a direct phase write.
         if self.advance(PhaseTrigger::Overload).is_err() {
-            tracing::error!(phase = ?self.phase, "overload had no Cancelled transition");
+            tracing::error!(
+                match_id = %self.match_id.0,
+                lobby_id = %self.lobby_id.0,
+                phase = ?self.phase,
+                "overload had no Cancelled transition"
+            );
         }
     }
 }

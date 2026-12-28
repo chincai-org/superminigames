@@ -57,6 +57,10 @@ pub enum EngineEvent {
     LobbyChanged(LobbySnapshot),
     /// A validated phase transition (ARC-3, section 12.1).
     PhaseChanged(Phase),
+    /// A slot's countdown begins (RND-15, PRO-22).
+    ///
+    /// Emitted when a slot's `ROUND_BREAK` wait starts, including slot 0.
+    SlotStarting { round_index: u32 },
     /// A slot is starting (section 5, stage B).
     RoundStarting {
         round_index: u32,

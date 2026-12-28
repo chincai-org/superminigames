@@ -30,7 +30,7 @@ This document merges the match rules spec and the Rust implementation spec. Matc
 | `superminigames-core` | Ids, config types, the `Game` trait and game-facing types, outcomes, thin scoring adapters over `logic`, shared RNG helpers, shared errors. | `logic`, `serde`, `serde_bytes`, `thiserror`, `uuid`, `rand_core`, `rand_chacha` | `tokio`, any I/O crate, wall-clock time, OS randomness |
 | `superminigames-protocol` | Wire types: `Envelope`, `ClientMessage`, `ServerMessage`, `ErrorCode`, version constant. | `core`, `serde`, `serde_bytes`, `rmp-serde`, `uuid`, `serde_json` (only behind an optional `json` debug feature) | `tokio`, `axum`, `engine`, `server` |
 | `superminigames-engine` | Lobby and match state machine, game selection, round runner, timers, presence, score aggregation, replay recording. | `core`, `logic`, `tokio` (sync, time, macros, rt), `rand_core`, `rand_chacha`, `thiserror`, `tracing`, `serde` | `axum`, `sqlx`, `protocol`, `chrono`, wall-clock time, OS randomness |
-| `superminigames-server` | Transport, session and auth boundary, hosting one engine actor per lobby, join codes, persistence, metrics. | `engine`, `protocol`, `core`, `axum`, `rustls`, `tokio`, `sqlx`, `tracing`, `uuid`, `chrono`, `rand`, `argon2`, `sha2`, `lettre`, `serde`, `serde_json`, `tokio-rustls`, `tower`, `tower-http`, `unicode-normalization`, `base64`, game crates (to register them, WSP-4) | `client` |
+| `superminigames-server` | Transport, session and auth boundary, hosting one engine actor per lobby, join codes, persistence, metrics. | `engine`, `protocol`, `core`, `axum`, `rustls`, `tokio`, `sqlx`, `tracing`, `uuid`, `chrono`, `rand`, `argon2`, `sha2`, `lettre`, `serde`, `serde_json`, `tokio-rustls`, `tower`, `tower-http`, `unicode-normalization`, `base64`, `rmp-serde` and `serde_bytes` (replay-log storage only, DEC-85), game crates (to register them, WSP-4) | `client` |
 | `superminigames-client` | Client-side integration layer: state mirror, command helpers, bindings used by web, desktop and mobile wrappers. | `protocol`, `core`, game crates (for legal-move hints, UIX-9) | `engine`, `server`, `tokio` runtime assumptions that break WASM |
 | `superminigames-games/<name>` | One crate per mini-game, implementing `Game` for exactly that game. | `core`, `rand_chacha`, `rand_core` | `engine`, `server`, `protocol`, `tokio`, other game crates |
 
@@ -311,6 +311,7 @@ pub enum EngineEvent {
     Game { round_index: u32, event: GameEvent },
     PlayerStatus { player: PlayerId, status: PlayerStatus },
     RoundDisqualified { round_index: u32, player: PlayerId },
+    SlotStarting { round_index: u32 },
     RoundFinished(RoundRecord),
     MatchFinished(MatchReport),
 }
@@ -376,7 +377,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - MTH-1: A match has `config.rounds` round slots, indexed `0..rounds-1`. Slots are processed in order, each exactly once. A skipped round still consumes its slot.
 - MTH-2: Round procedure. For each slot, the engine MUST perform these steps in this order:
 
-- RND-1: Phase `Starting`. Presence check and removal (PRS-2, PRS-3).
+- RND-1: Phase `Starting`. Wait `ROUND_BREAK` (RND-15), then take the presence snapshot, update streaks and remove players (PRS-2, PRS-3).
 - RND-2: If the number of InMatch players is 1 or fewer, go to `MatchFinished` now (before running this slot). Set `ended_early = true`.
 - RND-3: Participants = InMatch players that are Present, in seat order. With 2 or more, continue. If exactly 1 InMatch player is Present and at least 1 other InMatch player is absent, that player wins the round by forfeit (RND-14). If none is Present, record `Skipped(NotEnoughPlayers)` and go to `RoundFinished`.
 - RND-4: Build the pool (section 6). If empty, record `Skipped(EmptyPool)` and go to `RoundFinished`.
@@ -391,7 +392,7 @@ pub enum EngineError { Lobby(LobbyError), Input(InputError) }
 - RND-12: The board game MUST be fully reset every round: every attempt uses a fresh instance from the factory, and the engine MUST NOT carry any game state between rounds or attempts.
 - RND-13: Disconnects between the presence snapshot and the start of play: for every participant whose `connected` flag is `false` right after a successful `initialize`, the engine starts their reconnect grace at `at_ms = 0` (PRS-6). If every participant's grace has expired, the engine MUST end the round immediately (treat as the deadline, TMR-4).
 - RND-14: **Forfeit (Confirmed).** When exactly one InMatch player is Present at a round start and another InMatch player is absent, the engine records a forfeit round: the present player takes place 1 and the absent InMatch players share the places below, scored by SCR-6 with `n` = the number of InMatch players (12 points for the present player and 0 for the absent one in a 2-player match). No game is selected or started, `games_started` does not change, and the record is `RoundStatus::Forfeit` with the absent players in `forfeited`.
-- RND-15: After a round is recorded, the engine MUST wait `ROUND_BREAK` before starting the next slot (not after the last one). `Connection` events keep updating presence during the break, and the presence snapshot (RND-1) is taken when the break ends.
+- RND-15: **Countdown before every round (Confirmed).** Every slot's `Starting` phase begins with a wait of `ROUND_BREAK`: the match-start countdown for the first slot and the break between rounds for later slots. `Connection` events keep updating presence during the wait, and the presence snapshot (RND-1) is taken when the wait ends. The engine emits `EngineEvent::SlotStarting { round_index }` when the wait begins.
 - MTH-3: When the phase becomes `MatchFinished` (after the last slot, or by RND-2), the engine MUST produce a `MatchReport` with the final ranking (FIN-1) and emit `EngineEvent::MatchFinished`.
 
 ## 6. Game selection and randomness
@@ -564,7 +565,7 @@ pub fn points_for_place(n: usize, place: usize, group: usize) -> u32 {
 | Starting | attempt succeeded | - | InRound |
 | InRound | game finished, or deadline reached, or all participants left | - | RoundFinished |
 | InRound | Fatal error or panic, or invalid result | - | RoundFinished (Skipped) |
-| RoundFinished | more slots remain, after `ROUND_BREAK` (RND-15) | - | Starting (next slot) |
+| RoundFinished | more slots remain | - | Starting (next slot) |
 | RoundFinished | last slot processed | - | MatchFinished |
 | MatchFinished, Cancelled | any | - | terminal |
 
@@ -619,7 +620,7 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-4: Engine-internal state, RNG state and replay logs MUST NOT appear in protocol types. The server owns the mapping between protocol types and engine types.
 - PRO-5: The protocol is command/event based. Clients send commands. The server validates and broadcasts authoritative events. Clients MUST NOT send scores, places or outcomes; the server MUST NOT accept them.
 - PRO-6: Client to server (`ClientMessage`): `CreateLobby { config, visibility }` (`config` is a `LobbyConfig`, PRO-16; `visibility` is `Public` or `Private` with no code, PRO-21), `JoinLobby { target }` (`target` is a `LobbyRef`, PRO-20), `ListPublicLobbies`, `JoinQueue { preset }`, `LeaveQueue`, `LeaveLobby`, `SetReady { ready }`, `UpdateSettings { update }`, `StartMatch`, `CancelLobby`, `GameInput { action }`, `Ping { nonce }`.
-- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `LobbyCode { code }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `InputRejected { round_index, reason }`, `LobbyClosed { reason }`, `RoundScored { round_index, placements, points, forfeit }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
+- PRO-7: Server to client (`ServerMessage`): `LobbyState { snapshot }`, `PublicLobbies { lobbies }`, `LobbyCode { code }`, `QueueStatus { state, waited_secs }`, `MatchFound { lobby_id, accept_secs }`, `RoundCountdown { round_index, starts_in_secs }`, `RoundStarting { round_index, game_id, game_name, participants, time_limit_secs }`, `GameEvent { payload }`, `InputRejected { round_index, reason }`, `LobbyClosed { reason }`, `RoundScored { round_index, placements, points, forfeit }`, `RoundSkipped { round_index, reason }`, `ScoreUpdate { totals }`, `PlayerStatus { player, status }`, `Resync { phase, round_index, is_participant }`, `MatchFinished { ranking }`, `Error { code, message }`, `Pong { nonce }`.
 - PRO-8: Errors are structured. `ErrorCode` is an enum mapped from `LobbyError`, `InputError` and `ConfigError`, plus the server-level codes `ProtocolMismatch`, `MalformedMessage`, `RateLimited`, `ServerBusy`, `Unauthorized`, `AlreadyInLobby` and `LobbyNotFound`, and for the HTTP auth endpoints `InvalidCredentials`, `InvalidUsername`, `WeakPassword`, `UsernameTaken`, `InvalidEmail`, `EmailNotVerified` and `InvalidToken`. `message` is human-readable text only.
 - PRO-9: `GameEvent::ToPlayer` payloads MUST be delivered only to that player. Broadcast payloads go to all seated players.
 - PRO-10: The server MUST reject messages larger than 64 KiB (Default) with `MalformedMessage`.
@@ -634,6 +635,7 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 - PRO-19: **Wire mirrors.** `protocol` defines its own wire types for `LobbySnapshot`, `SkipReason`, `PlayerStatus`, `RankEntry`, `SettingsUpdate` and `Visibility` (the wire `Visibility` is `Public` or `Private`, with no code); the server maps between them and the engine types (PRO-4). The wire `LobbySnapshot` MUST NOT contain the match seed or a join code.
 - PRO-20: `LobbyRef` is `Id(LobbyId)` (public lobbies, from the list) or `Code(JoinCode)` (private lobbies, by code alone). An unknown code and a wrong code MUST both fail with `InvalidJoinCode`, so a code never reveals whether a lobby exists.
 - PRO-21: **Join code delivery.** The client never supplies a join code: the server generates it (SRV-4). `LobbyCode { code }` MUST be sent only to the host of a private lobby: right after the lobby is created or made private, and on every re-attach of the host. No other message carries a join code.
+- PRO-22: At the start of every slot, including the first, the server MUST send `RoundCountdown { round_index, starts_in_secs }` with `starts_in_secs = ROUND_BREAK` before `RoundStarting`, so clients can show the countdown.
 
 ## 15. Server, storage, and observability
 
@@ -658,11 +660,13 @@ Round disqualification is NOT a `Standing` state; it exists only inside that rou
 ### 15.2 Storage
 
 - STO-1: Persistence lives only in the server's storage module behind a `Storage` trait. `core`, `engine`, games and `client` MUST NOT touch a database.
-- STO-2: Persisted by default: the `MatchReport` (match id, lobby id, config including the seed, per-round records without replay logs, final ranking), server-added UTC timestamps (`chrono::DateTime<Utc>`), and player accounts if the auth layer uses them.
+- STO-2: Persisted by default: the `MatchReport` (match id, lobby id, config including the seed, every field of each per-round record (including disqualifications and removals in skipped rounds), without replay logs, final ranking), server-added UTC timestamps (`chrono::DateTime<Utc>`), and player accounts if the auth layer uses them.
 - STO-3: Replay logs are persisted only when replay recording is enabled.
 - STO-4: Transient round state is NOT persisted.
 - STO-5: The database layer uses `sqlx`. The database engine and schema are not specified here (SPEC-GAP, SCP-2).
 - STO-6: Storage failures MUST NOT affect a running match. Persist after `MatchFinished`, retry with backoff on failure, and log errors. The engine actor never waits on storage.
+- STO-7: Persisted replay logs MUST identify players by seat number, not by player id, and are purged after 30 days (Default).
+- STO-8: A stored match MUST round-trip: loading it rebuilds a `MatchReport` equal to the original, except for replay logs.
 
 ### 15.3 Observability
 
@@ -796,6 +800,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-PRO-10: Given a `LobbyState` sent after `StartMatch`, then it contains neither the seed nor a join code (PRO-19, SRV-10).
 - T-PRO-11: Given a round start, then `RoundStarting.participants[0]` is the first mover (PRO-18, RND-11).
 - T-PRO-12: Given a private lobby, then only the host receives `LobbyCode` (on creation, when made private, and on re-attach), no other message contains a join code, and a client-supplied code is rejected as `MalformedMessage` (PRO-21).
+- T-PRO-13: Given any slot starts, including round 0, then `RoundCountdown` with `starts_in_secs = ROUND_BREAK` is sent before `RoundStarting` (PRO-22, RND-15).
 
 ### Server and storage
 
@@ -810,6 +815,8 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-SRV-9: Given a full engine inbox, then the command is answered `ServerBusy` and is not dropped silently (SRV-12).
 - T-STO-1: Given a finished match and a storage backend that fails, then the match still completes normally and the result is retried (STO-6).
 - T-STO-2: Given a finished match with replay recording off, then no replay log is stored (STO-3).
+- T-STO-3: Given replay recording on, then stored replay logs contain no player ids and replaying a stored log reproduces the original events and result (STO-7, REP-2).
+- T-STO-4: Given a match with a forfeit round, a skipped round with `NoResults` disqualifications, and a player removed at a round start, then loading the stored match rebuilds an equal `MatchReport` (STO-8, STO-2).
 - T-OBS-1: Given a running match, then every log event and span carries `match_id` and `lobby_id` (OBS-1).
 
 ### Match
@@ -818,7 +825,7 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 - T-MTH-2: The worked example in section 16 reproduces its totals and final ranking exactly, using scripted games (MTH-2, MTH-3).
 - T-MTH-3: Given a match where several games start and one round is skipped, then the first mover alternates between the two players for each game that started, the first game's first mover equals the opening bit, and the skipped round does not change the alternation (RNG-11, RND-11).
 - T-MTH-4: Given a 3-round match where B is absent at the starts of rounds 1 and 2 after A won round 0, then A wins rounds 1 and 2 by forfeit and the totals are A 36, B 0; given both players absent at a round start, then `Skipped(NotEnoughPlayers)` (RND-14).
-- T-MTH-5: Given a round ends, then the next presence check happens exactly `ROUND_BREAK` later (paused time), and a player who reconnects during the break is a participant in the next round (RND-15).
+- T-MTH-5: Given any slot, including the first, then `SlotStarting` is emitted and the presence check happens exactly `ROUND_BREAK` later (paused time), and a player who reconnects during that wait is a participant (RND-15).
 - T-ARC-1: Given a subscriber that never reads and a full event channel, then the actor stops without blocking, the phase becomes `Cancelled`, and the server closes the lobby's connections and counts the overload (ARC-10, ARC-8).
 - T-ARC-2: Given a full match, then every pick, skip, removal and point in the `MatchReport` can be rebuilt from the emitted `EngineEvent`s (ARC-3).
 - T-ARC-3: Given a transition that `next_phase` does not allow, then the engine returns a typed error and does not panic (ARC-5).
@@ -906,6 +913,15 @@ Each test is Given / When / Then. Test names SHOULD include the ID. Verification
 | DEC-76 | Move-input size budget is 48 bytes: with named-map MessagePack the envelope costs 29 bytes (a 4-byte chess move is 33 bytes, an 11-byte checkers chain 40). The earlier 32-byte figure was an unmeasured guess. | Default (measured) | Compact array encoding for hot messages. |
 | DEC-77 | The client never supplies a join code; the server generates it and sends it only to the host in `LobbyCode`. No snapshot or other message carries a code. | Default | Include the code in the host's `LobbyState`. |
 | DEC-78 | The engine emits `RoundDisqualified { round_index, player }` when a grace expires (approved while building M3). | Confirmed | No event; rely on `RoundScored`. |
+| DEC-79 | Checkers follows the WCDF repetition draw, granted automatically with no claim (replaces the earlier "no repetition draw"). | Confirmed | No repetition draw. |
+| DEC-80 | Xiangqi follows CXA 2020 (the WXF text could not be verified): checking moves stay legal; a one-sided repeating checker loses; mutual checking is a draw. Replaces the earlier "illegal checking move" rule. | Confirmed | Illegal checking move. |
+| DEC-81 | Doushouqi: a player with no legal move loses (the brief proposed a draw, citing one academic source). | Confirmed | Draw. |
+| DEC-82 | Shogi squares are numbered by role (rank 0 is the first mover's back rank), not by colour. | Default | Fixed Black or White orientation. |
+| DEC-83 | Stored matches keep one result row per seat for every recorded round (including skipped rounds), so every `RoundRecord` field round-trips. | Default | Store the report as one JSON document. |
+| DEC-84 | Persisted replay logs use seat numbers instead of player ids, a versioned MessagePack format, and a 30-day purge. | Default | Keep replays indefinitely, or not persist them. |
+| DEC-85 | The server may depend on `rmp-serde` and `serde_bytes`, used only to encode and decode persisted replay logs (the same crates and versions as `protocol`). | Confirmed | Put the replay codec in `protocol` or `core`. |
+| DEC-86 | A `ROUND_BREAK` countdown (5 s) precedes every round, including the first, so nobody loses clock time while the board loads. | Confirmed | No countdown before round 0. |
+| DEC-87 | Every player's first move must come within 30 s (plus the 1 s flag grace) of their first turn starting, or they lose the round. | Confirmed | First mover only, or clock only. |
 
 ## 19. Verification and change policy
 
@@ -986,7 +1002,7 @@ pub fn add_points(total: u32, points: u32) -> u32;                        // SCR
 | `join_code_parse` | `core` | `JoinCode` constructor, config and filter validation | LOB-3, LOB-12 | Never panics; accepted codes are exactly 6 characters from A-Z and 0-9. |
 | `engine_commands` | `engine` | Arbitrary sequences of `Command` from arbitrary players (join, leave, ready, settings, connection, input) | LOB-*, PRS-*, FLR-8 | Never panics; at most `MAX_PLAYERS` seats; every phase change is allowed by `next_phase`; totals stay within `12 * rounds`. |
 | `game_action_<game>` | each game crate | `GameAction` payloads passed to `tick` | GAM-6, T-GAM-3 | Never panics; `result()` passes RND-9 validation. |
-| `replay_log_decode` | `engine` | Decode and replay of a `ReplayLog` | REP-2 | Never panics; replay is deterministic. |
+| `replay_log_decode` | `server` | Decode and replay of a `ReplayLog` | REP-2 | Never panics; replay is deterministic. |
 | `storage_load` | `server` | Loading a persisted `MatchReport` | STO-2 | Never panics; save then load round-trips. |
 | `auth_input` | `server` | Username and password parsing and validation (length, Unicode normalization) | SEC-4, SEC-10 | Never panics; accepted values satisfy the policy; no input makes hashing allocate beyond its fixed budget. |
 
@@ -1133,7 +1149,7 @@ The rules in this section are the Default rule set for v1. Each game lives in it
 
 - GME-1: Crates and ids: `superminigames-games/chess` (`GameId("chess")`), `checkers` (`"checkers"`), `xiangqi` (`"xiangqi"`), `shogi` (`"shogi"`) and `doushouqi` (`"doushouqi"`). Each exposes `pub fn create() -> Box<dyn Game>` (WSP-4).
 - GME-2: All five support exactly 2 players (`supports_players(n)` is `n == 2`), use `ScoringMode::Placement` and `TimeModel::PlayerClocks`, and are perfect-information games (no `ToPlayer` events).
-- GME-3: The first player in `players` moves first (White in chess, Black in checkers, Red in xiangqi, Sente in shogi, the first side in doushouqi). A game never chooses the first mover itself.
+- GME-3: The first player in `players` moves first (White in chess, Red in checkers (called Black in American checkers), Red in xiangqi, Sente in shogi, the first side in doushouqi). A game never chooses the first mover itself.
 - GME-4: Results: a win gives the winner `Placed(1)` and the loser `Placed(2)`. A draw, for games that define one, gives both `Placed(1)`, which splits the points (SCR-6). Ways to lose: checkmate or no legal move (per game), resignation, clock reaching zero, abandonment.
 - GME-5: Each game defines its own action encoding in its own section (22.3 to 22.7). The engine never interprets action bytes. A malformed or unknown action is rejected with `InputRejected` (GAM-6).
 - GME-6: **Draw by agreement** (Confirmed: allowed in all five games) is implemented by each game itself. A player may have one outstanding offer. It lapses when the opponent moves or declines. Accepting with no outstanding offer from the opponent is rejected. An accepted offer ends the game as a draw.
@@ -1143,6 +1159,7 @@ The rules in this section are the Default rule set for v1. Each game lives in it
 - GME-10: Each game defines its own event payloads; the engine never interprets them. The initial games SHOULD emit, after every accepted action, one `Broadcast` containing the applied action bytes, both remaining clocks in milliseconds (u32 little-endian each) and a state byte (0 playing, 1 first mover won, 2 second mover won, 3 draw), so clients can render without extra requests.
 - GME-11: Each game MUST ship rule-conformance tests with published reference data (perft node counts for standard chess positions; hand-verified position suites for the others).
 - GME-12: **Game-owned termination.** Everything about how a game decides legality, termination, draws, repetition, move limits and its hard-cap result belongs to that game (WSP-9). A game MUST NOT end in a draw by a condition its own section does not list, and MUST NOT borrow another game's rules.
+- GME-13: The detailed rules of each game (move generation, special moves, edge cases, sources) are in `spec/rules/<game>.md`. This section and the decision log override a brief where they differ (DEC-79 to DEC-82). Doushouqi has no federation rulebook; its rules are project rules.
 
 ### 22.2 Clocks
 
@@ -1153,6 +1170,7 @@ Default clock rule for the initial games. Each game implements it inside its own
 - CLK-3: `next_wakeup_ms` returns `turn_start_ms + remaining_ms + CLOCK_GRACE_MS` for the player to move, where `CLOCK_GRACE_MS = LAG_CAP_MS` (Default). When the engine ticks `TimeAdvanced` at or after that time, the player to move loses on time. The grace lets a legitimate move still in flight arrive and be charged correctly before the flag falls.
 - CLK-4: Chess exception: if the player who ran out of time could never be checkmated (the opponent has insufficient mating material), the game is a draw instead.
 - CLK-5: Clocks are server-authoritative (LAT-8).
+- CLK-6: **First-move timeout for every player (Confirmed).** Each player's first move of the game must be made within `FIRST_MOVE_TIMEOUT_MS = 30_000` plus `CLOCK_GRACE_MS` of the start of that player's first turn: for the first mover, the start of the round; for the second player, the tick that applied the first move. A player who has not moved by then MUST lose the round: they are `Placed(2)` and the opponent `Placed(1)`. `next_wakeup_ms` returns the earlier of this wake-up and the flag wake-up (CLK-3). A first move processed before the wake-up is accepted and the game continues normally. This applies to a connected player; a disconnected one is covered by the reconnect grace (PRS-6).
 
 ### 22.3 Chess
 
@@ -1165,15 +1183,15 @@ Default clock rule for the initial games. Each game implements it inside its own
 ### 22.4 Checkers (English draughts)
 
 - CHK-1: English draughts on 8x8, played on the 32 dark squares. Men move one square diagonally forward; kings move one square diagonally in any direction. Capture is mandatory. A multiple jump must be completed. A man reaching the far row becomes a king and the move ends. A player with no legal move loses.
-- CHK-2: Automatic draw (this game's own rule, Default): 40 moves (80 plies) without a capture or a man move. Checkers has no repetition draw.
-- CHK-3: Dark squares are numbered 0 to 31, row by row, starting from the first mover's back row. Move payload: `[0, n, sq_1, ..., sq_n]` with n >= 2: the start square followed by every landing square. The first mover plays Black, the side that moves first in English draughts.
+- CHK-2: Automatic draws (this game's own rules, from the WCDF English-draughts rules as encoded in `spec/rules/checkers.md` sections 7.5 and 7.6; Confirmed): (a) repetition: the same piece placement with the same side to move, under the repetition condition given in that brief; the server grants the draw automatically as soon as the condition holds for the player to move, with no claim action; (b) no progress: over each player's previous 40 moves no uncrowned man advanced and no piece was captured (80 plies). There is no other automatic draw.
+- CHK-3: The first mover plays Red (the WCDF name; American checkers calls it Black). Dark squares use the WCDF numbering 1 to 32 minus 1, so wire indices are 0 to 31, starting from the first mover's back row (squares 1 to 12 hold the first mover's men). Move payload: `[0, n, sq_1, ..., sq_n]` with n >= 2: the start square followed by every landing square.
 - CHK-4: Other actions: Resign `[1]`, OfferDraw `[2]`, AcceptDraw `[3]`, DeclineDraw `[4]`. Draw by agreement is allowed (GME-6).
 - CHK-5: Hard cap (this game's own rule): a game still unfinished at the round deadline is a draw.
 
 ### 22.5 Xiangqi
 
 - XQ-1: Standard xiangqi on 9 files by 10 ranks: general, advisors, elephants, horses (blockable at the leg), chariots, cannons (capture by jumping exactly one screen), soldiers. Elephants cannot cross the river. Generals and advisors stay in the palace. The two generals may never face each other on an open file. Checkmate and stalemate both lose for the player to move.
-- XQ-2: Repetition and move limit (Default, simplified for v1): a move that gives check and would create a third repetition by continuous checking is illegal. Otherwise threefold repetition is a draw. 60 moves (120 plies) without a capture is a draw. Chase rules are not implemented in v1 (DEC-47).
+- XQ-2: Repetition and move limit (this game's own rules, from CXA 2020 as encoded in `spec/rules/xiangqi.md` section 17; Confirmed; the WXF primary text could not be verified): a checking move is never illegal because of repetition, and the game is decided afterwards. When a position repeats, if only one side gave check on every move of the repeating cycle, that side loses; if both sides did, the game is a draw; if neither side did, threefold repetition is a draw. 120 consecutive plies (60 rounds) without a capture is a draw. Agreement draws are allowed without CXA's early-offer restriction. Chase rules are not implemented in v1 (DEC-47).
 - XQ-3: Squares are numbered `rank * 9 + file`, 0 to 89, with rank 0 the first mover's back rank and file 0 on that player's left. Move payload: `[0, from, to]`. The first mover plays Red.
 - XQ-4: Other actions: Resign `[1]`, OfferDraw `[2]`, AcceptDraw `[3]`, DeclineDraw `[4]`. Draw by agreement is allowed (GME-6).
 - XQ-5: Hard cap (this game's own rule): a game still unfinished at the round deadline is a draw.
@@ -1182,7 +1200,7 @@ Default clock rule for the initial games. Each game implements it inside its own
 
 - SHG-1: Standard shogi on 9x9 with drops. A captured piece goes to the capturer's hand and may later be dropped on an empty square instead of making a move. The promotion zone is the three far ranks; promotion is optional unless the piece would have no legal move (pawn or lance on the last rank, knight on the last two ranks). Illegal: a second unpromoted pawn in the same file for the same player (nifu), a pawn drop that gives checkmate (uchifuzume), and a drop where the piece could never move. Checkmate loses, and a player with no legal move loses.
 - SHG-2: Repetition: the same position four times (sennichite) is a draw, except that the side that gave check on every move of the repetition loses. Impasse declaration (jishogi) is not implemented in v1 (DEC-47).
-- SHG-3: Squares are numbered `rank * 9 + file`, 0 to 80, from the first mover's view. Move payload: `[0, from, to, promote, drop]` where `from` is 0xFF for a drop, `promote` is 0 or 1, and `drop` is 0 for a board move or the piece kind for a drop (1 pawn, 2 lance, 3 knight, 4 silver, 5 gold, 6 bishop, 7 rook). The first mover plays Sente (Black).
+- SHG-3: Squares are numbered `rank * 9 + file`, 0 to 80, by role, not by colour: rank 0 is the first mover's back rank and file 0 is on the first mover's left, as seen from the first mover's side. Move payload: `[0, from, to, promote, drop]` where `from` is 0xFF for a drop, `promote` is 0 or 1, and `drop` is 0 for a board move or the piece kind for a drop (1 pawn, 2 lance, 3 knight, 4 silver, 5 gold, 6 bishop, 7 rook). The first mover plays Sente (Black).
 - SHG-4: Other actions: Resign `[1]`, OfferDraw `[2]`, AcceptDraw `[3]`, DeclineDraw `[4]`. Draw by agreement is allowed (GME-6).
 - SHG-5: Hard cap (this game's own rule): a game still unfinished at the round deadline is a draw.
 
@@ -1208,7 +1226,11 @@ Default clock rule for the initial games. Each game implements it inside its own
 - T-GME-8: Given players passed as `[x, y]`, then `x` moves first in every game (GME-3, RND-11).
 - T-GME-9: Given the reference rule suites, then every game passes them (GME-11).
 - T-GME-10: Given the same seed, players and `(at_ms, input)` sequence, then replaying a game reproduces the same events and result for every game (REP-2).
-- T-GME-11: Given each game, then it ends in a draw only by the conditions listed in its own section; in particular, repeated positions do not end a checkers or doushouqi game in a draw (GME-12).
+- T-GME-11: Given each game, then it ends in a draw only by the conditions listed in its own section; in particular, repeated positions do not end a doushouqi game in a draw, and a checkers game ends in a draw by the WCDF repetition rule without any claim action (GME-12, CHK-2).
+- T-GME-12: Given a xiangqi cycle in which only one side gives check on every move, then those checking moves are accepted as legal and that side loses when the repetition completes; given both sides checking on every move, then the game is a draw; given no continuous check, then threefold repetition is a draw (XQ-2).
+- T-GME-13: Given a checkers position that satisfies the WCDF repetition condition, then the game ends in a draw automatically; given 40 moves each with no man advance and no capture, then it ends in a draw (CHK-2).
+- T-GME-14: Given a doushouqi player with no legal move, then that player loses and the opponent is `Placed(1)` (DSQ-3).
+- T-GME-15: Given each game where a player makes no first move (the first mover from the round start, the second player from the first move being applied), then the game ends at that player's first-move wake-up with them `Placed(2)`; given a first move at 29 s, then the game continues (CLK-6).
 - T-WSP-2: Given the game crates, then none depends on another game crate, and `core` contains no rules, draw or clock code (WSP-9, WSP-1, WSP-5).
 
 ## 23. Joining a match and client UI
@@ -1231,7 +1253,7 @@ Decision: a three-entry home screen and a board-first match screen. Players spen
 - UIX-1: The home screen MUST offer exactly these entries: Play now (joins the queue), Browse lobbies, Create lobby.
 - UIX-2: The lobby list SHOULD show host, seats, rounds and time per round, refresh every 3 s while open (rate-limited, SEC-9), and have a "Join by code" field for private lobbies.
 - UIX-3: The lobby room SHOULD show both seats with ready state, a Ready button and Leave; the host also sees settings (disabled while anyone is Ready, LOB-6) and Start. The host of a private lobby also sees its join code (`LobbyCode`).
-- UIX-4: The match screen SHOULD fill the screen with the board, both clocks beside it (server values, counted down locally), a thin strip with "Round n of N" and running totals, Resign and Offer draw in a menu, and a connection indicator (RTT from `Ping`).
+- UIX-4: The match screen SHOULD fill the screen with the board, both clocks beside it (server values, counted down locally), a thin strip with "Round n of N" and running totals, Resign and Offer draw in a menu, and a connection indicator (RTT from `Ping`). Before every round, including the first, it SHOULD show the `ROUND_BREAK` countdown (`RoundCountdown`), and each player SHOULD see the 30 s first-move countdown on their first turn (CLK-6).
 - UIX-5: Premove MUST work as follows: when it is not the player's turn, a move can be queued; it is highlighted; one gesture cancels it; it is sent immediately when the opponent's move arrives (LAT-4); and it is cleared when rejected.
 - UIX-6: Round and match results SHOULD appear as a short overlay with places and points, then auto-continue with a visible countdown (`ROUND_BREAK`); the final screen shows ranks and "Back to home".
 - UIX-7: On reconnect the client SHOULD show a banner and use `Resync` (PRO-14). While the opponent is `Away` mid-round it SHOULD show a countdown of the reconnect grace (`RECONNECT_GRACE_SECS`, exported by `protocol`). If the player is not in the current round it SHOULD say "You will rejoin next round".

@@ -278,3 +278,41 @@ fn t3_5_the_connection_caps_default() {
     assert_eq!(DEFAULT_MAX_CONNECTIONS_PER_IP, 64);
     assert_eq!(DEFAULT_MAX_CONNECTIONS_PER_ACCOUNT, 4);
 }
+
+/// SRV-13, SEC-1: the web root, the ACME webroot and the optional plaintext
+/// redirect listener are unset by default and parse when given.
+// TEST: none
+// REQ: SRV-13, SEC-1
+#[test]
+fn t_srv_13_deployment_paths_are_optional() {
+    let config = parse(&base_env()).expect("a complete environment must parse");
+    assert_eq!(config.web_root, None);
+    assert_eq!(config.acme_root, None);
+    assert_eq!(config.http_redirect_addr, None);
+
+    let mut entries = base_env();
+    set(&mut entries, "SMG_WEB_ROOT", "/opt/smg/web/dist");
+    set(&mut entries, "SMG_ACME_ROOT", "/var/www/smg");
+    set(&mut entries, "SMG_HTTP_REDIRECT_ADDR", "0.0.0.0:80");
+    let config = parse(&entries).expect("deployment paths must parse");
+    assert_eq!(config.web_root, Some(PathBuf::from("/opt/smg/web/dist")));
+    assert_eq!(config.acme_root, Some(PathBuf::from("/var/www/smg")));
+    assert_eq!(config.http_redirect_addr, Some(addr("0.0.0.0:80")));
+}
+
+/// A malformed plaintext listen address is a typed error, not a silent
+/// default, so a typo cannot leave port 80 closed (SEC-1, T-SEC-10).
+// TEST: none
+// REQ: SEC-1, T-SEC-10
+#[test]
+fn t_sec_10_a_bad_redirect_address_is_typed() {
+    let mut entries = base_env();
+    set(&mut entries, "SMG_HTTP_REDIRECT_ADDR", "not-an-address");
+    assert_eq!(
+        parse(&entries),
+        Err(ConfigError::BadAddress {
+            name: "SMG_HTTP_REDIRECT_ADDR",
+            value: "not-an-address".to_owned(),
+        })
+    );
+}

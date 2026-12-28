@@ -5,7 +5,7 @@ use superminigames_core::game::{Game, GameAction, GameInput};
 use superminigames_core::ids::PlayerId;
 use superminigames_core::outcome::{DisqualificationReason, PlayerOutcome};
 use superminigames_games_chess::ChessGame;
-use superminigames_games_chess::clock::{CLOCK_GRACE_MS, Clocks};
+use superminigames_games_chess::clock::{CLOCK_GRACE_MS, Clocks, FIRST_MOVE_TIMEOUT_MS};
 use superminigames_games_chess::state::{BLACK, WHITE};
 
 fn player(n: u64) -> PlayerId {
@@ -48,10 +48,11 @@ fn t_gme_2_clocks_split_the_limit_and_the_first_mover_starts_at_zero() {
     );
     assert_eq!(
         game.next_wakeup_ms(),
-        Some(301_000),
+        Some(u64::from(FIRST_MOVE_TIMEOUT_MS + CLOCK_GRACE_MS)),
         "CLK-3, CLOCK_GRACE_MS"
     );
     assert_eq!(CLOCK_GRACE_MS, 1_000);
+    assert_eq!(FIRST_MOVE_TIMEOUT_MS, 30_000);
 
     // CLK-1: the two clocks together equal time_limit_ms.
     let mut odd = ChessGame::new();
@@ -67,7 +68,15 @@ fn t_gme_2_clocks_split_the_limit_and_the_first_mover_starts_at_zero() {
 /// REQ: CLK-2
 #[test]
 fn t_gme_3_the_charge_is_elapsed_minus_credit() {
+    // CLK-6: a seat's first move is a grace period and is never charged, so each
+    // block spends that free move before the charge it checks.
     let mut clocks = Clocks::new(600_000);
+    assert!(!clocks.charge(WHITE, 0, 0), "the first-move window is free");
+    assert_eq!(
+        clocks.remaining(WHITE),
+        300_000,
+        "the free move costs nothing"
+    );
     // REQ: CLK-2 — elapsed 1500 ms and credit 1000 ms charges 500 ms.
     assert!(!clocks.charge(WHITE, 1_500, 1_000));
     assert_eq!(clocks.remaining(WHITE), 299_500);
@@ -75,12 +84,14 @@ fn t_gme_3_the_charge_is_elapsed_minus_credit() {
 
     // REQ: CLK-2 — elapsed 300 ms and credit 1000 ms charges nothing.
     let mut clocks = Clocks::new(600_000);
+    assert!(!clocks.charge(WHITE, 0, 0), "the first-move window is free");
     assert!(!clocks.charge(WHITE, 300, 1_000));
     assert_eq!(clocks.remaining(WHITE), 300_000, "never a negative charge");
     assert_eq!(clocks.turn_start_ms(), 300);
 
     // A charge past the remaining time loses on time.
     let mut clocks = Clocks::new(600_000);
+    assert!(!clocks.charge(BLACK, 0, 0), "the first-move window is free");
     assert!(clocks.charge(BLACK, 300_001, 0));
     assert_eq!(clocks.remaining(BLACK), 0);
 }
@@ -93,6 +104,7 @@ fn t_gme_3_the_charge_is_elapsed_minus_credit() {
 #[test]
 fn t_gme_3_a_repeated_tick_charges_nothing() {
     let mut clocks = Clocks::new(600_000);
+    assert!(!clocks.charge(WHITE, 0, 0), "the first-move window is free");
     assert!(!clocks.charge(WHITE, 5_000, 0));
     assert_eq!(clocks.turn_start_ms(), 5_000);
     assert!(!clocks.charge(WHITE, 5_000, 0));
@@ -108,9 +120,9 @@ fn t_gme_4_a_clock_reaching_zero_loses_the_game() {
     game.initialize(0xabc, &players, 600_000)
         .expect("two players");
 
-    // The wake-up is exactly when the first mover's clock runs out (CLK-3).
-    let wakeup = game.next_wakeup_ms().expect("the game is running");
-    assert_eq!(wakeup, 301_000);
+    // CLK-6: the first-move timeout is the earliest wake-up, so the flag is
+    // not the next one; tick straight to the flag deadline (CLK-3).
+    let wakeup = 301_000;
     let events = game
         .tick(wakeup, GameInput::TimeAdvanced)
         .expect("a tick never fails here");
@@ -151,9 +163,21 @@ fn t_gme_4_a_move_before_the_wake_up_is_processed_normally() {
     game.initialize(0xabc, &players, 600_000)
         .expect("two players");
 
+    // CLK-6: each seat's first move is a grace period and costs nothing, so the
+    // clock can be spent down by the moves that follow them.
+    game.tick(0, move_input(players[WHITE as usize], 12, 28, 0))
+        .expect("a tick never fails here");
+    game.tick(0, move_input(players[BLACK as usize], 52, 36, 0))
+        .expect("a tick never fails here");
+    assert_eq!(
+        game.clocks().remaining(WHITE),
+        300_000,
+        "both first moves free"
+    );
+
     // A move one millisecond before the limit is a legal charge.
     let events = game
-        .tick(299_999, move_input(players[WHITE as usize], 12, 28, 0))
+        .tick(299_999, move_input(players[WHITE as usize], 1, 18, 0))
         .expect("a tick never fails here");
     assert!(matches!(
         events.as_slice(),
@@ -163,7 +187,7 @@ fn t_gme_4_a_move_before_the_wake_up_is_processed_normally() {
     assert_eq!(game.clocks().remaining(WHITE), 1);
     // CLK-2: the opponent's clock now starts at that `at_ms`.
     assert_eq!(game.clocks().turn_start_ms(), 299_999);
-    // Waiting for the opponent now wakes at their own deadline.
+    // Both first moves are behind us, so only the flag is left to wake for.
     assert_eq!(game.next_wakeup_ms(), Some(299_999 + 300_000 + 1_000));
 }
 
@@ -176,7 +200,7 @@ fn t_gme_4_a_move_past_the_remaining_time_flags_the_mover() {
     game.initialize(0xabc, &players, 600_000)
         .expect("two players");
 
-    // White has 300_000 ms; the move arrives one millisecond past that.
+    // CLK-6: the first move arrives past the first-move deadline, so it loses.
     game.tick(300_001, move_input(players[WHITE as usize], 12, 28, 0))
         .expect("a tick never fails here");
     assert!(
@@ -209,7 +233,8 @@ fn t_gme_4_flagging_against_a_lone_king_is_a_draw() {
         ),
     );
 
-    let wakeup = game.next_wakeup_ms().expect("the game is running");
+    // CLK-6: tick straight to the flag deadline (CLK-3).
+    let wakeup = 301_000;
     game.tick(wakeup, GameInput::TimeAdvanced)
         .expect("a tick never fails here");
     assert!(game.is_finished());
@@ -243,7 +268,8 @@ fn t_gme_4_flagging_against_mating_material_is_a_loss() {
                 .expect("a valid FEN"),
         ),
     );
-    let wakeup = game.next_wakeup_ms().expect("the game is running");
+    // CLK-6: tick straight to the flag deadline (CLK-3).
+    let wakeup = 301_000;
     game.tick(wakeup, GameInput::TimeAdvanced)
         .expect("a tick never fails here");
     assert_eq!(
@@ -317,4 +343,119 @@ fn t_gme_6_the_hard_cap_is_a_draw() {
     for (_, outcome) in &outcomes {
         assert_eq!(*outcome, PlayerOutcome::Placed(1), "chess's cap is a draw");
     }
+}
+
+/// TEST: T-GME-15
+/// REQ: CLK-6
+#[test]
+fn t_gme_15_a_missing_first_move_loses_at_the_first_move_timeout() {
+    let players = players();
+    let mut game = ChessGame::new();
+    game.initialize(0xabc, &players, 600_000)
+        .expect("two players");
+
+    let deadline = u64::from(FIRST_MOVE_TIMEOUT_MS + CLOCK_GRACE_MS);
+    assert_eq!(game.next_wakeup_ms(), Some(deadline), "CLK-6");
+    assert!(
+        game.tick(deadline - 1, GameInput::TimeAdvanced)
+            .expect("a tick never fails here")
+            .is_empty(),
+        "nothing ends before the deadline"
+    );
+    assert!(!game.is_finished());
+
+    let events = game
+        .tick(deadline, GameInput::TimeAdvanced)
+        .expect("a tick never fails here");
+    assert_eq!(events.len(), 1, "the timeout is broadcast");
+    assert!(game.is_finished());
+    let outcomes = game.result().outcomes;
+    assert_eq!(outcomes.len(), 2, "every participant is reported (GAM-7)");
+    assert_eq!(
+        outcomes
+            .iter()
+            .find(|(id, _)| *id == players[WHITE as usize])
+            .map(|(_, outcome)| *outcome),
+        Some(PlayerOutcome::Placed(2)),
+        "the first mover has not moved, so they lose"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .find(|(id, _)| *id == players[BLACK as usize])
+            .map(|(_, outcome)| *outcome),
+        Some(PlayerOutcome::Placed(1)),
+        "the opponent wins"
+    );
+}
+
+/// TEST: T-GME-15
+/// REQ: CLK-6
+#[test]
+fn t_gme_15_a_first_move_at_29_seconds_is_accepted() {
+    let players = players();
+    let mut game = ChessGame::new();
+    game.initialize(0xabc, &players, 600_000)
+        .expect("two players");
+
+    let events = game
+        .tick(29_000, move_input(players[WHITE as usize], 12, 28, 0))
+        .expect("a tick never fails here");
+    assert_eq!(events.len(), 1, "the first move is accepted and broadcast");
+    assert!(!game.is_finished(), "the game continues");
+    assert_eq!(game.clocks().turn_start_ms(), 29_000);
+    assert_eq!(
+        game.next_wakeup_ms(),
+        Some(29_000 + u64::from(FIRST_MOVE_TIMEOUT_MS + CLOCK_GRACE_MS)),
+        "CLK-6: the second mover's first-move deadline is now the wake-up"
+    );
+}
+
+/// TEST: T-GME-15
+/// REQ: CLK-6
+#[test]
+fn t_gme_15_a_missing_second_move_loses_at_the_first_move_timeout() {
+    let players = players();
+    let mut game = ChessGame::new();
+    game.initialize(0xabc, &players, 600_000)
+        .expect("two players");
+
+    // The first mover plays at 29_000 ms; the second mover's turn starts there.
+    game.tick(29_000, move_input(players[WHITE as usize], 12, 28, 0))
+        .expect("a tick never fails here");
+    assert!(!game.is_finished(), "the game continues");
+
+    // CLK-6: the second mover also has FIRST_MOVE_TIMEOUT_MS + CLOCK_GRACE_MS.
+    let deadline = 29_000 + u64::from(FIRST_MOVE_TIMEOUT_MS + CLOCK_GRACE_MS);
+    assert_eq!(game.next_wakeup_ms(), Some(deadline), "CLK-6");
+    assert!(
+        game.tick(deadline - 1, GameInput::TimeAdvanced)
+            .expect("a tick never fails here")
+            .is_empty(),
+        "nothing ends before the deadline"
+    );
+    assert!(!game.is_finished());
+
+    let events = game
+        .tick(deadline, GameInput::TimeAdvanced)
+        .expect("a tick never fails here");
+    assert_eq!(events.len(), 1, "the timeout is broadcast");
+    assert!(game.is_finished());
+    let outcomes = game.result().outcomes;
+    assert_eq!(
+        outcomes
+            .iter()
+            .find(|(id, _)| *id == players[BLACK as usize])
+            .map(|(_, outcome)| *outcome),
+        Some(PlayerOutcome::Placed(2)),
+        "the second mover has not moved, so they lose"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .find(|(id, _)| *id == players[WHITE as usize])
+            .map(|(_, outcome)| *outcome),
+        Some(PlayerOutcome::Placed(1)),
+        "the opponent wins"
+    );
 }

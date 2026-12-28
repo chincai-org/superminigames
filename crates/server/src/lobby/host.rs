@@ -12,20 +12,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use rand::TryRng;
 use rand::rngs::SysRng;
 use superminigames_core::config::{MAX_PLAYERS, MatchConfig, SettingsUpdate};
 use superminigames_core::game::{GameEvent, GameFactory};
-use superminigames_core::ids::{JoinCode, LobbyId, MatchId, Player, PlayerId, Visibility};
+use superminigames_core::ids::{GameId, JoinCode, LobbyId, MatchId, Player, PlayerId, Visibility};
 use superminigames_engine::Phase as EnginePhase;
 use superminigames_engine::actor::{
-    Command, EngineEvent, EngineInit, EngineOptions, TickObserver, spawn_engine_observed,
+    Command, DEFAULT_EVENT_CAPACITY, EngineEvent, EngineInit, EngineOptions, TickObserver,
+    spawn_engine_observed_with_event_capacity,
 };
 use superminigames_engine::error::{EngineError, InputError, LobbyError};
 use superminigames_engine::registry::GameRegistry;
 use superminigames_engine::report::{
-    LobbySnapshot as EngineLobbySnapshot, MatchReport, PlayerStatus as EnginePlayerStatus,
-    RoundRecord, SkipReason as EngineSkipReason, Standing,
+    LobbySnapshot as EngineLobbySnapshot, PlayerStatus as EnginePlayerStatus, RoundRecord,
+    SkipReason as EngineSkipReason, Standing,
 };
 use superminigames_protocol::client_msg::{
     ClientMessage, LobbyConfig, LobbyRef, LobbyVisibility, SettingsUpdate as WireSettingsUpdate,
@@ -37,13 +39,14 @@ use superminigames_protocol::server_msg::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::http::auth::lock;
 use crate::http::error::ApiError;
 use crate::limits::{LOBBY_CREATE, RateLimiter};
 use crate::metrics::Metrics;
-use crate::storage::PgStore;
+use crate::storage::{FinishedMatch, MatchWriter, PgStore};
 use crate::supervisor::{Admission, Supervisor};
 use crate::ws::host::{AttachError, ConnectionId, Frame, HostFuture, LobbyHost, Outbound};
 
@@ -71,15 +74,20 @@ impl MetricsTickObserver {
 }
 
 impl TickObserver for MetricsTickObserver {
-    fn observe(&self, elapsed: std::time::Duration) {
-        self.metrics.observe_tick_latency(elapsed);
+    fn observe(&self, game: &GameId, elapsed: std::time::Duration) {
+        self.metrics.observe_tick_latency(&game.0, elapsed);
     }
 }
 
-/// Match reporting seam. T3.5 deliberately has no storage writer.
+/// Match reporting seam (T3.5, T6.1).
+///
+/// The engine publishes a [`MatchReport`] that carries no time, so the host adds
+/// the two UTC instants the storage layer persists (STO-2) before handing it on.
+/// `report` is called from the lobby's event pump and MUST NOT block on I/O
+/// (STO-6): the T6.1 writer only enqueues.
 pub trait MatchSink: Send + Sync + 'static {
     /// Hands one finished match to whatever persists or accounts for it.
-    fn report(&self, report: MatchReport);
+    fn report(&self, finished: FinishedMatch);
 }
 
 /// Default reporting emits a structured event and does not perform I/O.
@@ -87,14 +95,47 @@ pub trait MatchSink: Send + Sync + 'static {
 pub struct TracingMatchSink;
 
 impl MatchSink for TracingMatchSink {
-    fn report(&self, report: MatchReport) {
+    fn report(&self, finished: FinishedMatch) {
+        let report = &finished.report;
         tracing::info!(
             match_id = %report.match_id.0,
             lobby_id = %report.lobby_id.0,
             rounds = report.rounds.len(),
             ended_early = report.ended_early,
+            started_at = %finished.started_at,
+            ended_at = %finished.ended_at,
             "match finished"
         );
+    }
+}
+
+/// Persists every finished match through the bounded T6.1 writer (STO-6).
+pub struct StorageMatchSink {
+    writer: MatchWriter,
+}
+
+impl StorageMatchSink {
+    /// Wraps the writer the storage module spawned.
+    pub fn new(writer: MatchWriter) -> Self {
+        Self { writer }
+    }
+}
+
+impl MatchSink for StorageMatchSink {
+    fn report(&self, finished: FinishedMatch) {
+        // STO-6: a full queue is a database that has been unreachable long
+        // enough to back up. Nothing in the match path may wait on it, so the
+        // report is dropped and the failure is logged with its match.
+        let match_id = finished.report.match_id.0;
+        let lobby_id = finished.report.lobby_id.0;
+        if !self.writer.try_send(finished) {
+            tracing::error!(
+                %match_id,
+                %lobby_id,
+                pending = self.writer.pending(),
+                "the match report queue is full and the report is dropped"
+            );
+        }
     }
 }
 
@@ -114,6 +155,19 @@ impl GameSet {
     /// selectable yet, which is the truth for a build without a game.
     pub fn new(factories: Vec<GameFactory>) -> Self {
         Self { factories }
+    }
+
+    /// The `GameId` of every game this set serves, sorted (WSP-4, TYP-2).
+    ///
+    /// `platform_host` builds the set from a literal list of factories, so this
+    /// is what pins "every game crate this build serves" against the spec's
+    /// five ids (GME-1) in a test (T-WSP-4).
+    pub fn game_ids(&self) -> Vec<String> {
+        self.registry()
+            .games()
+            .iter()
+            .map(|game| game.id().0.clone())
+            .collect()
     }
 
     /// A registry holding one prototype of every game in this set (TYP-3).
@@ -140,6 +194,12 @@ pub struct HostOptions {
     pub debug_seed: Option<u64>,
     /// Matchmaking presets this host serves (MAT-1; tests may add a preset).
     pub matchmaking_presets: BTreeMap<String, LobbyConfig>,
+    /// The engine's outbound event depth (ARC-8); `None` is the engine default.
+    ///
+    /// Tests set a tiny value so one burst of events fills the channel and the
+    /// ARC-10 overload path runs end to end. `EngineOptions` cannot carry it
+    /// because `section 3` fixes that shape.
+    pub event_capacity: Option<usize>,
 }
 
 /// Whether a lobby was created by a human or by the matchmaker (MAT-7).
@@ -179,6 +239,12 @@ struct RuntimeLobby {
     /// cancel because the engine publishes the cancellation before it answers
     /// (PRO-17).
     pending_close: Option<LobbyClosedReason>,
+    /// Server UTC instant of `PhaseChanged(Starting)`, which is what STO-2
+    /// stores as `matches.started_at`. `None` until the match actually starts.
+    started_at: Option<DateTime<Utc>>,
+    /// Monotonic instant of the current `RoundStarting`, which is what the
+    /// OBS-3 round-duration histogram measures from. `None` between rounds.
+    round_started_at: Option<Instant>,
 }
 
 impl RuntimeLobby {
@@ -399,7 +465,7 @@ impl EngineLobbyHost {
         let tick_observer = Arc::new(MetricsTickObserver::new(Arc::clone(
             self.supervisor.metrics(),
         )));
-        let mut handle = spawn_engine_observed(
+        let mut handle = spawn_engine_observed_with_event_capacity(
             EngineInit {
                 lobby_id,
                 match_id,
@@ -409,6 +475,9 @@ impl EngineLobbyHost {
                 registry: self.games.registry(),
                 options: self.options.engine,
             },
+            self.options
+                .event_capacity
+                .unwrap_or(DEFAULT_EVENT_CAPACITY),
             Some(tick_observer),
         )
         .map_err(map_lobby)?;
@@ -443,6 +512,8 @@ impl EngineLobbyHost {
                 statuses: [(player.id, PlayerStatus::Present)].into_iter().collect(),
                 snapshot: Some(snapshot.clone()),
                 pending_close: None,
+                started_at: None,
+                round_started_at: None,
             },
         );
         // PRO-7: the creator learns the lobby they just made. This is not a
@@ -464,7 +535,21 @@ impl EngineLobbyHost {
         }
         let inner = Arc::clone(&self.inner);
         let sink = Arc::clone(&self.sink);
-        tokio::spawn(event_pump(inner, lobby_id, events, sink));
+        let metrics = self.supervisor.metrics();
+        // OBS-3: one lobby was created, counted once every fallible step above
+        // has succeeded so a refused create is not a lobby.
+        metrics.lobby_created();
+        // OBS-1: one span per lobby carries both correlation ids, and every
+        // event the pump emits below inherits them. `lobby_id` is also on the
+        // span because the engine's own events are logged from inside it.
+        let span = tracing::info_span!(
+            "lobby",
+            match_id = %match_id.0,
+            lobby_id = %lobby_id.0
+        );
+        tokio::spawn(
+            event_pump(inner, lobby_id, match_id, events, sink, metrics.clone()).instrument(span),
+        );
         Ok(lobby_id)
     }
 
@@ -1345,8 +1430,10 @@ impl EngineLobbyHost {
 async fn event_pump(
     inner: Arc<AsyncMutex<HostInner>>,
     lobby_id: LobbyId,
+    match_id: MatchId,
     mut events: tokio::sync::mpsc::Receiver<EngineEvent>,
     sink: Arc<dyn MatchSink>,
+    metrics: Arc<Metrics>,
 ) {
     while let Some(event) = events.recv().await {
         let mut guard = inner.lock().await;
@@ -1412,6 +1499,11 @@ async fn event_pump(
                 }
                 EngineEvent::PhaseChanged(phase) => {
                     state.phase = phase;
+                    // STO-2: `matches.started_at` is the server's UTC instant at
+                    // the transition that starts the match, not a client's clock.
+                    if phase == EnginePhase::Starting {
+                        state.started_at.get_or_insert_with(Utc::now);
+                    }
                     let message = ServerMessage::Resync {
                         phase: protocol_phase(phase),
                         round_index: state.round_index,
@@ -1433,16 +1525,29 @@ async fn event_pump(
                         remove = true;
                     }
                 }
+                EngineEvent::SlotStarting { round_index } => {
+                    // PRO-22: the countdown precedes `RoundStarting` so clients
+                    // can show `ROUND_BREAK` before the slot begins.
+                    let message = ServerMessage::RoundCountdown {
+                        round_index,
+                        starts_in_secs: superminigames_engine::actor::ROUND_BREAK.as_secs(),
+                    };
+                    connections.broadcast(&state.recipients(), &message, Some(true));
+                }
                 EngineEvent::RoundStarting {
                     round_index,
                     game,
                     participants,
                     time_limit_secs,
                 } => {
+                    // OBS-3: one round of `game` begins here, so this is where the
+                    // per-game selection counter is recorded.
+                    metrics.game_selected(&game.0);
                     state.phase = EnginePhase::InRound;
                     state.round_index = round_index;
                     state.participants = participants.clone();
                     state.left_round.clear();
+                    state.round_started_at = Some(Instant::now());
                     let message = ServerMessage::RoundStarting {
                         round_index,
                         game_id: game.clone(),
@@ -1493,6 +1598,32 @@ async fn event_pump(
                     connections.broadcast(&state.recipients(), &message, None);
                 }
                 EngineEvent::RoundFinished(record) => {
+                    // OBS-3: one round ended, so its wall-clock duration is one
+                    // observation. The clock is the server's monotonic one, and
+                    // a round the host never saw start (`round_started_at` still
+                    // `None`) contributes nothing rather than a bogus zero.
+                    let duration = state
+                        .round_started_at
+                        .take()
+                        .map(|started| started.elapsed());
+                    if let Some(duration) = duration {
+                        metrics.observe_round_duration(duration);
+                    }
+                    // OBS-2: one structured event per round carrying the index,
+                    // game, participants, attempts, status and duration. The
+                    // match's span already carries `match_id` and `lobby_id`
+                    // (OBS-1), so these fields inherit both.
+                    tracing::info!(
+                        match_id = %match_id.0,
+                        lobby_id = %lobby_id.0,
+                        round_index = record.round_index,
+                        game = record.game.as_ref().map_or("-", |game| game.0.as_str()),
+                        participants = record.participants.len(),
+                        attempts = record.attempts,
+                        status = round_status_text(&record.status),
+                        duration_ms = duration.map(|value| value.as_millis()),
+                        "round finished"
+                    );
                     state.phase = EnginePhase::RoundFinished;
                     state.round_index = record.round_index;
                     state.totals = score_totals(&record);
@@ -1500,7 +1631,20 @@ async fn event_pump(
                     connections.broadcast(&state.recipients(), &message, Some(false));
                 }
                 EngineEvent::MatchFinished(report) => {
-                    sink.report(report.clone());
+                    // STO-2, STO-6: the report leaves the match path here. A
+                    // match the engine started without a `PhaseChanged(Starting)`
+                    // has no start instant, so it is stored as an instantaneous
+                    // match rather than with an invented one.
+                    // OBS-3: a match reached `MatchFinished`, which is the only
+                    // place the completion counter can be honest.
+                    metrics.match_completed();
+                    let ended_at = Utc::now();
+                    let started_at = state.started_at.unwrap_or(ended_at);
+                    sink.report(FinishedMatch {
+                        report: report.clone(),
+                        started_at,
+                        ended_at,
+                    });
                     let message = ServerMessage::MatchFinished {
                         ranking: report.final_ranking.iter().map(rank_entry).collect(),
                     };
@@ -1534,6 +1678,9 @@ async fn event_pump(
         }
     }
     // ARC-10: the stream closed under the pump, which is the overload path. The
+    // counter is the observable OBS-3 requires, and it is recorded before the
+    // lobby is torn down so the metric is never lost with the entry.
+    metrics.engine_overloaded();
     // players are told before the entry that holds the handle goes away (PRO-17).
     let mut guard = inner.lock().await;
     if matchmaker::lobby_closed(&mut guard.matchmaker, lobby_id).is_some() {
@@ -1752,6 +1899,26 @@ fn score_totals(record: &RoundRecord) -> Vec<PlayerPoints> {
             points: *points,
         })
         .collect()
+}
+
+/// The OBS-2 round status as one lowercase word, for the structured round log.
+///
+/// A skipped round keeps its reason, because "skipped" alone does not say
+/// whether the pool was empty or the game aborted (FLR-4, RND-3, RND-4).
+fn round_status_text(status: &superminigames_engine::report::RoundStatus) -> &'static str {
+    use superminigames_engine::report::{RoundStatus, SkipReason};
+    match status {
+        RoundStatus::Scored => "scored",
+        RoundStatus::Forfeit => "forfeit",
+        RoundStatus::Skipped(reason) => match reason {
+            SkipReason::NotEnoughPlayers => "skipped_not_enough_players",
+            SkipReason::EmptyPool => "skipped_empty_pool",
+            SkipReason::StartFailed => "skipped_start_failed",
+            SkipReason::NoResults => "skipped_no_results",
+            SkipReason::InvalidReport => "skipped_invalid_report",
+            SkipReason::GameAborted => "skipped_game_aborted",
+        },
+    }
 }
 
 fn round_message(record: RoundRecord) -> ServerMessage {

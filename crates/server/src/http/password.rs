@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use crate::auth::password::{MAX_PASSWORD_CHARS, normalize_for_verify, normalize_password};
+use crate::auth::password::{MAX_PASSWORD_CHARS, check_password_policy, normalize_for_verify};
 use crate::auth::reset::EmailTokenKind;
 use crate::auth::throttle::LoginThrottle;
 use crate::email::templates;
@@ -91,8 +91,8 @@ pub async fn reset(
     body: Result<Json<ResetPasswordRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = body?;
-    let normalized = normalize_password(&request.new_password)
-        .map_err(|code| ApiError::new(code, "weak password"))?;
+    let normalized = check_password_policy(&request.new_password)
+        .map_err(|reason| ApiError::new(reason.code(), reason.message()))?;
     let token = redeem_token(&state, &request.token, EmailTokenKind::Reset).await?;
     let password_hash = state.hashes.hash(normalized).await.map_err(auth_error)?;
     state
@@ -119,8 +119,10 @@ pub async fn reset(
         .account_by_id(token.account_id)
         .await
         .map_err(|error| internal(&error))?;
-    if let Some(account) = account {
-        enqueue(&state, templates::password_changed(&account.email))?;
+    if let Some(account) = account
+        && enqueue(&state, templates::password_changed(&account.email)).is_err()
+    {
+        tracing::error!("the password reset notice could not be queued");
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -150,6 +152,9 @@ pub async fn change(
     let caller = authenticate(&state, &headers).await?;
     require_same_origin(&state, &caller, &headers)?;
     let keys = vec![ip_key, LoginThrottle::account_key(&caller.account.username)];
+    if let Some(wait) = lock(&state.logins).retry_after(&keys[1..], now) {
+        return Err(retry_later(wait));
+    }
 
     // SEC-4/SEC-22: bound the work exactly as login does, so this route cannot
     // be used to spend unbounded Argon2 time on a huge "current password".
@@ -172,8 +177,8 @@ pub async fn change(
     }
     lock(&state.logins).record_success(&keys);
 
-    let normalized = normalize_password(&request.new_password)
-        .map_err(|code| ApiError::new(code, "weak password"))?;
+    let normalized = check_password_policy(&request.new_password)
+        .map_err(|reason| ApiError::new(reason.code(), reason.message()))?;
     let password_hash = state.hashes.hash(normalized).await.map_err(auth_error)?;
     state
         .store
@@ -187,6 +192,8 @@ pub async fn change(
         .revoke_other_sessions(caller.account.id, caller.session.id)
         .await
         .map_err(|error| internal(&error))?;
-    enqueue(&state, templates::password_changed(&caller.account.email))?;
+    if enqueue(&state, templates::password_changed(&caller.account.email)).is_err() {
+        tracing::error!("the password change notice could not be queued");
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }

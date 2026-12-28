@@ -134,6 +134,10 @@ fn server_messages() -> Vec<ServerMessage> {
             lobby_id: lobby(1),
             accept_secs: 15,
         },
+        ServerMessage::RoundCountdown {
+            round_index: 0,
+            starts_in_secs: 5,
+        },
         ServerMessage::RoundStarting {
             round_index: 0,
             game_id: GameId("chess".to_string()),
@@ -1076,12 +1080,12 @@ fn golden() -> Vec<(&'static str, Vec<u8>, Vec<&'static str>)> {
         ),
         (
             "server_round_starting.msgpack",
-            encode_server(&ServerEnvelope::new(server[4].clone())).expect("encodes"),
+            encode_server(&ServerEnvelope::new(server[5].clone())).expect("encodes"),
             vec!["RoundStarting", "round_index", "game_id", "participants"],
         ),
         (
             "server_match_finished.msgpack",
-            encode_server(&ServerEnvelope::new(server[13].clone())).expect("encodes"),
+            encode_server(&ServerEnvelope::new(server[14].clone())).expect("encodes"),
             vec!["MatchFinished", "ranking", "rank", "standing"],
         ),
     ]
@@ -1193,6 +1197,7 @@ fn server_variant_name(message: &ServerMessage) -> &'static str {
         ServerMessage::LobbyCode { .. } => "LobbyCode",
         ServerMessage::QueueStatus { .. } => "QueueStatus",
         ServerMessage::MatchFound { .. } => "MatchFound",
+        ServerMessage::RoundCountdown { .. } => "RoundCountdown",
         ServerMessage::RoundStarting { .. } => "RoundStarting",
         ServerMessage::GameEvent { .. } => "GameEvent",
         ServerMessage::InputRejected { .. } => "InputRejected",

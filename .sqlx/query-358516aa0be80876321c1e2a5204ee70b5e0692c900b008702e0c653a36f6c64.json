@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, lobby_id, rounds, round_time_limit_secs,\n                      max_absent_round_starts, filter_mode, filter_game_ids,\n                      started_at, ended_at, ended_early\n               FROM matches\n               WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "lobby_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "lobby_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rounds",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "rounds"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "round_time_limit_secs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "round_time_limit_secs"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_absent_round_starts",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "max_absent_round_starts"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "filter_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "filter_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "filter_game_ids",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "filter_game_ids"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ended_early",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "matches",
+            "name": "ended_early"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "358516aa0be80876321c1e2a5204ee70b5e0692c900b008702e0c653a36f6c64"
+}

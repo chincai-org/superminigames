@@ -1,0 +1,112 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT round_index, seat, participated, place, points, disqualification,\n                      forfeited, removed_this_round\n               FROM round_results\n               WHERE match_id = $1\n               ORDER BY round_index, seat",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "round_index",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "round_index"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seat",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "seat"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "participated",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "participated"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "place",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "place"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "points",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "points"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "disqualification",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "disqualification"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "forfeited",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "forfeited"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "removed_this_round",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "round_results",
+            "name": "removed_this_round"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "4d5ecb341b414d5b6c24b3c5df7baadf5450a81167a0a132f310b75fe6aaffe0"
+}

@@ -2,7 +2,7 @@
 //! SCR-6, SCR-7 and SCR-11 properties of VER-14 for `places_from_keys`,
 //! `points_for_place` and `round_points`.
 //!
-//! VER-19: proptest covers the VER-14 properties until Verus lands in T8.2.
+//! VER-19: proptest mirrors the VER-14 properties alongside the Verus proofs of T8.2.
 //! Keys are built directly from the SCR-3 table; mapping `PlayerOutcome` to a
 //! key is the `core` adapter's job (T1.5), not this crate's.
 

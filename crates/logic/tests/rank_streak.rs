@@ -2,7 +2,7 @@
 //! SCR-10 rows of VER-14 for `rank_players`, `next_streak`, `add_points` and
 //! `fill_missing_outcome`.
 //!
-//! VER-19: proptest covers the VER-14 properties until Verus lands in T8.2.
+//! VER-19: proptest mirrors the VER-14 properties alongside the Verus proofs of T8.2.
 
 use proptest::prelude::*;
 use superminigames_logic::outcome::{MissingOutcome, fill_missing_outcome};

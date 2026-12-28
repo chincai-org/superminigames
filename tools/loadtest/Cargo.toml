@@ -16,10 +16,13 @@ superminigames-protocol = { path = "../../crates/protocol" }
 # The bot tool is the client half of the harness: this crate drives it for real
 # instead of reimplementing the TLS and subprotocol rules (T3.7).
 superminigames-botclient = { path = "../botclient" }
-# T4.4: every input must be a legal chess move, or the engine answers
-# `InputRejected` and the LAT-2 interval is never taken. Sending moves the
-# rules accept is what makes the measurement mean anything.
+# T4.4: legal move mirrors for every RND-4 selection. A rejected input records no
+# LAT-2 tick, so the loadtest tracks every game's own rules (T-GME-3).
 superminigames-games-chess = { path = "../../crates/games/chess" }
+superminigames-games-checkers = { path = "../../crates/games/checkers" }
+superminigames-games-xiangqi = { path = "../../crates/games/xiangqi" }
+superminigames-games-shogi = { path = "../../crates/games/shogi" }
+superminigames-games-doushouqi = { path = "../../crates/games/doushouqi" }
 # HTTP: the ws-ticket call and reading `/metrics` as text.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util", "sync"] }
 thiserror = "2"

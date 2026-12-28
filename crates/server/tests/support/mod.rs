@@ -33,6 +33,9 @@ pub struct TestServer {
     pub tls_addr: SocketAddr,
     /// The plaintext loopback health/metrics listener.
     pub internal_addr: SocketAddr,
+    /// The plaintext redirect listener, present when the config sets
+    /// `SMG_HTTP_REDIRECT_ADDR` (SEC-1, T-SEC-10).
+    pub redirect_addr: Option<SocketAddr>,
     state: AppState,
     /// The recording mail sender backing `state.email` (T3.8).
     email: Arc<RecordingSender>,
@@ -114,10 +117,22 @@ impl TestServer {
             .local_addr()
             .expect("internal local address");
 
+        let redirect_listener = match config.http_redirect_addr {
+            Some(_) => Some(
+                tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind the redirect listener"),
+            ),
+            None => None,
+        };
+        let redirect_addr = redirect_listener
+            .as_ref()
+            .map(|listener| listener.local_addr().expect("redirect local address"));
         // Keep the real configuration but point it at the ephemeral ports.
         let mut bound = config.clone();
         bound.bind_addr = tls_addr;
         bound.metrics_addr = internal_addr;
+        bound.http_redirect_addr = redirect_addr;
         // T3.8: tests read the mail a user would receive, so every server uses
         // a recording sender instead of SMTP.
         let email = Arc::new(RecordingSender::new());
@@ -148,19 +163,32 @@ impl TestServer {
                 .await;
             }
         });
+        let internal_receiver = receiver.clone();
+        let redirect_receiver = receiver.clone();
         let internal_task = tokio::spawn(async move {
             let _ = axum::serve(internal_listener, internal)
-                .with_graceful_shutdown(wait_for_shutdown(receiver))
+                .with_graceful_shutdown(wait_for_shutdown(internal_receiver))
                 .await;
         });
-
+        let redirect_state = state.clone();
+        let redirect_task = tokio::spawn(async move {
+            if let Some(listener) = redirect_listener {
+                let _ = axum::serve(
+                    listener,
+                    superminigames_server::http::redirect::redirect_router(redirect_state),
+                )
+                .with_graceful_shutdown(wait_for_shutdown(redirect_receiver))
+                .await;
+            }
+        });
         Self {
             tls_addr,
             internal_addr,
+            redirect_addr,
             state,
             email,
             shutdown,
-            tasks: vec![api_task, internal_task],
+            tasks: vec![api_task, internal_task, redirect_task],
         }
     }
 

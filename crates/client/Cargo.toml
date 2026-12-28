@@ -4,6 +4,30 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lib]
+# PLAN section 7 "Web UI": the TypeScript UI loads this crate as a WASM module,
+# and the native tests use it as an ordinary rlib.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 superminigames-core = { path = "../core" }
 superminigames-protocol = { path = "../protocol" }
+# spec 1.1: the client gets its legal-move hints from the game crates' own rules
+# instead of keeping a second copy (UIX-9).
+superminigames-games-chess = { path = "../games/chess" }
+superminigames-games-checkers = { path = "../games/checkers" }
+superminigames-games-xiangqi = { path = "../games/xiangqi" }
+superminigames-games-shogi = { path = "../games/shogi" }
+superminigames-games-doushouqi = { path = "../games/doushouqi" }
+# The `player_id` the login JSON carries is a UUID string and `PlayerId` has no
+# `FromStr` (WSP-8, spec 1.1), so the client parses it. Same version as `core`
+# and `protocol`; added with user approval (WSP-10).
+uuid = "1"
+# PLAN section 7 "Web UI": the `wasm_bindgen` bindings the TypeScript UI calls.
+# Both crates are optional and only built behind the `wasm` feature.
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen", "dep:js-sys"]

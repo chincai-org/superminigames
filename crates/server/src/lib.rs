@@ -10,6 +10,7 @@ pub mod config;
 pub mod email;
 pub mod error;
 pub mod http;
+pub mod jobs;
 pub mod limits;
 pub mod lobby;
 pub mod matchmaker;
@@ -55,13 +56,27 @@ async fn run_async(config: Arc<Config>) -> Result<(), ServerError> {
 
     let tls_listener = tls::TlsListener::bind(tls_config, config.bind_addr).await?;
     let internal_listener = tokio::net::TcpListener::bind(config.metrics_addr).await?;
+    // SEC-1, T-SEC-10: the optional plaintext listener only redirects to HTTPS
+    // and answers ACME HTTP-01 challenges. Without SMG_HTTP_REDIRECT_ADDR the
+    // process opens no plaintext socket at all (M3 TLS ruling).
+    let redirect_listener = match config.http_redirect_addr {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
 
     let api = http::api_router(state.clone());
     let internal = http::internal_router(state.clone());
+    // PLAN 2.4, SEC-14: the daily retention sweep. Detached because nothing
+    // waits for it, and the first run is one full interval away so startup never
+    // spends time on maintenance.
+    jobs::spawn(state.store.clone());
     // The process is serving; later tasks gate readiness on the database too
     // (PLAN 8.3).
     state.ready.store(true, Ordering::Release);
     tracing::info!(
+        redirect = ?config.http_redirect_addr,
+        web_root = ?config.web_root,
+        acme_root = ?config.acme_root,
         public = %config.bind_addr,
         internal = %config.metrics_addr,
         "listening"
@@ -84,15 +99,27 @@ async fn run_async(config: Arc<Config>) -> Result<(), ServerError> {
     )
     .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
     let internal_server = axum::serve(internal_listener, internal)
-        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx));
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
+    let redirect_server = async move {
+        match redirect_listener {
+            Some(listener) => {
+                axum::serve(listener, http::redirect::redirect_router(state.clone()))
+                    .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+                    .await
+            }
+            None => Ok(()),
+        }
+    };
 
-    // Both routers must be polled at once: `axum::serve` is a future that only
+    // Every router must be polled at once: `axum::serve` is a future that only
     // runs while it is awaited, so awaiting the public one first would leave the
     // loopback listener accepting connections nobody answers (PLAN 8.3).
-    let (api_result, internal_result) = tokio::join!(api_server, internal_server);
+    let (api_result, internal_result, redirect_result) =
+        tokio::join!(api_server, internal_server, redirect_server);
     signal.abort();
     api_result?;
     internal_result?;
+    redirect_result?;
     Ok(())
 }
 

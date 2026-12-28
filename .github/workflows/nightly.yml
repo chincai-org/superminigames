@@ -1,15 +1,10 @@
 # SuperMiniGames nightly verification (spec 19, plan 6.1).
 #
-# M0 stub. Nightly work is defined by plan 6.1: every fuzz target in VER-21 for
-# 10 minutes each (VER-20), the load test T-PERF-1, and Criterion benchmarks
-# reported non-blocking (VER-30, VER-32). None of those exist yet:
-#   * fuzz targets arrive in milestone M2, and
-#   * Criterion benchmarks are not allowed before the project is
-#     feature-complete (VER-30; T8.3 runs the load test).
-#
-# So this workflow is valid, runs nothing destructive, and only reports the stub
-# state. It must stay green on an empty workspace. The blocking checks live in
-# ci.yml; this file will grow the real nightly jobs in M2/T8.3/VER-30.
+# Nightly work from plan 6.1:
+#   * every fuzz target in VER-21 for 10 minutes each (VER-20, T-VER-3) —
+#     implemented below; the blocking checks live in ci.yml.
+#   * Criterion benchmarks, reported non-blocking (VER-30, VER-32) — implemented
+#     below; a regression is reported, never a merge blocker (T8.5).
 
 name: Nightly
 
@@ -28,24 +23,71 @@ permissions:
   contents: read
 
 jobs:
-  nightly-stub:
-    name: nightly placeholder
+  # VER-20, VER-21, T-VER-3: every target in the VER-21 table runs in its
+  # owning crate's fuzz workspace for 10 minutes.
+  fuzz:
+    name: fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: crates/engine
+            target: engine_commands
+          - crate: crates/protocol
+            target: protocol_decode
+          - crate: crates/server
+            target: auth_input
+          - crate: crates/server
+            target: replay_log_decode
+          - crate: crates/server
+            target: storage_load
+          - crate: crates/games/chess
+            target: game_action_chess
+          - crate: crates/games/checkers
+            target: game_action_checkers
+          - crate: crates/games/xiangqi
+            target: game_action_xiangqi
+          - crate: crates/games/shogi
+            target: game_action_shogi
+          - crate: crates/games/doushouqi
+            target: game_action_doushouqi
+          - crate: crates/core
+            target: join_code_parse
     steps:
       - uses: actions/checkout@v4
 
-      # TODO(M2, T8.3, VER-30): replace this placeholder with the real nightly
-      # work from plan 6.1:
-      #   * each VER-21 fuzz target for 10 minutes (VER-20):
-      #       cargo fuzz run <target> -- -max_total_time=600
-      #   * the load test T-PERF-1 (tools/loadtest, 50,000 matches).
-      #   * the Criterion benchmarks, reported non-blocking (VER-30, VER-32):
-      #       cargo bench
-      # A self-hosted or larger runner may be needed for the load test.
-      - name: Report nightly stub state
+      # cargo-fuzz needs nightly; the repo pins `rust-toolchain.toml` to the
+      # stable channel, so override it for the fuzz commands only.
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run ${{ matrix.target }} for 10 minutes (VER-20, VER-21, T-VER-3)
         run: |
           set -euo pipefail
-          echo "Nightly stub (spec/PLAN.md section 6.1): nothing to run yet."
-          echo "Fuzz targets (VER-21) arrive in M2; Criterion benches need a"
-          echo "feature-complete project (VER-30); the load test is T8.3."
-          echo "The blocking checks run in ci.yml on every push and pull request."
+          cd "${{ matrix.crate }}/fuzz"
+          RUSTUP_TOOLCHAIN=nightly cargo fuzz run "${{ matrix.target }}" -- -max_total_time=600
+
+  # VER-30, VER-32, T8.5: run the Criterion benches in release and compare them
+  # with the stored baseline in benches-baseline/. Criterion prints any change;
+  # a regression is reported in the run log and never fails the job.
+  bench:
+    name: criterion benchmarks (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run benches and compare with the stored baseline (VER-32)
+        run: scripts/bench.sh compare
+      - name: Upload Criterion report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-report
+          path: target/criterion
+          if-no-files-found: ignore

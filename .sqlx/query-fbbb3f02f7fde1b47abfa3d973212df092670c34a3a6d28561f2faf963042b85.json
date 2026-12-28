@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM accounts\n               WHERE email_verified_at IS NULL\n                 AND created_at <= now() - interval '24 hours'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "fbbb3f02f7fde1b47abfa3d973212df092670c34a3a6d28561f2faf963042b85"
+}

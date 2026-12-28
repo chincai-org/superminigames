@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seat, player_id, final_rank, total_points, removed\n               FROM match_players\n               WHERE match_id = $1\n               ORDER BY seat",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seat",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "seat"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "player_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "player_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "final_rank",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "final_rank"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "total_points",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "total_points"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "removed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "match_players",
+            "name": "removed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0da003e876d395e6dd19127c948df73d1aac7241426c93b9bbbbadd0ba60a108"
+}

@@ -1,7 +1,8 @@
 """Generate spec/TRACEABILITY.md from spec/SPEC.md (VER-40 to VER-43).
 
-python3 spec/traceability.py          write TRACEABILITY.md; exit 1 if a MUST requirement is uncovered
-python3 spec/traceability.py --check  write nothing; exit 1 if uncovered or TRACEABILITY.md is stale
+python3 spec/traceability.py                write TRACEABILITY.md; exit 1 if a MUST requirement is uncovered
+python3 spec/traceability.py --check        write nothing; exit 1 if uncovered or TRACEABILITY.md is stale
+python3 spec/traceability.py --code --check write nothing; also exit 1 if a spec test is not found in the code
 """
 
 import re
@@ -70,9 +71,50 @@ def build(s):
     return "\n".join(doc) + "\n", missing, len(must)
 
 
+CODE_SUFFIXES = {".rs", ".ts", ".svelte", ".js", ".mjs", ".cjs", ".py", ".sh"}
+CODE_SKIP = {
+    "target",
+    ".git",
+    "node_modules",
+    "dist",
+    "verus-x86-linux",
+    ".codegraph",
+    "artifacts",
+    "corpus",
+    "wasm",
+    "benches-baseline",
+}
+
+
+def tests_in_spec(s):
+    """Every `- T-AREA-N: ...` test definition in SPEC.md (VER-43)."""
+    return sorted(
+        {m.group(1) for m in re.finditer(r"^- (T-[A-Z]+-\d+)(?: \([^)]*\))?:", s, re.MULTILINE)},
+        key=lambda t: (t.split("-")[1], int(t.split("-")[2])),
+    )
+
+
+def tests_in_code():
+    """Spec test IDs the code claims: `t_<area>_<n>` test names or `TEST: T-XXX-N` comments."""
+    name = re.compile(r"\bt_([A-Za-z]+)_(\d+)(?![0-9A-Za-z])")
+    comment = re.compile(r"TEST:\s*(T-[A-Z]+-\d+)")
+    found = set()
+    for path in HERE.parent.rglob("*"):
+        if any(part in CODE_SKIP for part in path.relative_to(HERE.parent).parts):
+            continue
+        if not path.is_file() or path.suffix not in CODE_SUFFIXES:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        found.update(f"T-{m.group(1).upper()}-{m.group(2)}" for m in name.finditer(text))
+        found.update(m.group(1) for m in comment.finditer(text))
+    return found
+
+
 def main():
     check = "--check" in sys.argv
-    doc, missing, n = build(SPEC.read_text(encoding="utf-8"))
+    code = "--code" in sys.argv
+    spec_text = SPEC.read_text(encoding="utf-8")
+    doc, missing, n = build(spec_text)
     stale = (not OUT.exists()) or OUT.read_text(encoding="utf-8") != doc
     if not check:
         OUT.write_text(doc, encoding="utf-8")
@@ -83,8 +125,16 @@ def main():
     )
     if stale:
         print("TRACEABILITY.md is stale: run `python3 spec/traceability.py`")
-    sys.exit(1 if (missing or stale) else 0)
-
+    missing_tests = []
+    if code:
+        declared = tests_in_code()
+        spec_tests = tests_in_spec(spec_text)
+        missing_tests = [t for t in spec_tests if t not in declared]
+        print(
+            f"{len(spec_tests)} spec tests, {len(missing_tests)} missing in code"
+            + (f": {' '.join(missing_tests)}" if missing_tests else "")
+        )
+    sys.exit(1 if (missing or stale or missing_tests) else 0)
 
 if __name__ == "__main__":
     main()

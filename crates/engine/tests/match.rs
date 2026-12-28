@@ -1427,10 +1427,16 @@ async fn t_mth_5_the_next_presence_check_waits_for_the_round_break() {
     let (handle, mut events) = spawn(2, 3);
     ready_and_start(&handle).await;
     let mut finished_at = None;
+    let mut slot_at = Vec::new();
     let mut started_at = Vec::new();
     let mut participants = Vec::new();
     let result = loop {
         match events.recv().await {
+            // RND-15: the countdown begins every slot, slot 0 included.
+            Some(EngineEvent::SlotStarting { round_index }) => {
+                assert_eq!(round_index as usize, slot_at.len(), "slots in order");
+                slot_at.push(Instant::now());
+            }
             Some(EngineEvent::RoundStarting {
                 participants: seats,
                 ..
@@ -1470,6 +1476,19 @@ async fn t_mth_5_the_next_presence_check_waits_for_the_round_break() {
     };
     assert_eq!(result.rounds.len(), 2);
     assert_eq!(started_at.len(), 2, "two slots started");
+    // RND-15: every slot's `Starting` begins with the countdown, so slot 0 has
+    // one too and no slot starts without it.
+    assert_eq!(
+        slot_at.len(),
+        2,
+        "SlotStarting for every slot, slot 0 included"
+    );
+    for slot in &slot_at {
+        assert!(
+            started_at.iter().any(|start| *start - *slot == ROUND_BREAK),
+            "the presence check happens exactly ROUND_BREAK after SlotStarting"
+        );
+    }
     // RND-15, DEC-75: the break separates the recorded round from the next
     // presence check by exactly `ROUND_BREAK`.
     assert_eq!(

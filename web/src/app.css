@@ -1,0 +1,827 @@
+/* Self-hosted so the Tauri shell (default-src 'self') can load them too. */
+@font-face {
+	font-family: "Nunito";
+	font-style: normal;
+	font-weight: 200 1000;
+	font-display: swap;
+	src: url("/fonts/nunito-latin.woff2") format("woff2");
+}
+
+@font-face {
+	font-family: "JetBrains Mono";
+	font-style: normal;
+	font-weight: 100 800;
+	font-display: swap;
+	src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2");
+}
+
+:root {
+	/* Follow the OS colour scheme by default. The header toggle pins a scheme by
+	   rewriting <meta name="color-scheme"> in index.html; the :has() rules below
+	   mirror that meta back onto :root, because the meta is only a presentational
+	   hint and author CSS wins over it. */
+	color-scheme: light dark;
+
+	/* Platform palette: light is the design spec, dark is the same hues on
+	   dimmed surfaces with the accents kept bright (never darkened, rule 2). */
+	--cream-lt: #fffcf5;
+	--cream-dk: #191622;
+	--lavender-lt: #f0e8ff;
+	--lavender-dk: #2a2440;
+	--sky-lt: #e4f2fd;
+	--sky-dk: #1e2a3d;
+	--coral-hover-lt: #ff8c5a;
+	--coral-hover-dk: #ff8c5a;
+	--coral-press-lt: #e5551f;
+	--coral-press-dk: #e5551f;
+	--purple-lt: #7c3aed;
+	--purple-dk: #b39dff;
+	--sunny-hover-lt: #ffc933;
+	--sunny-hover-dk: #ffc933;
+	--ink-lt: #2d2d3a;
+	--ink-dk: #f3effc;
+	--slate-lt: #5a5a6e;
+	--slate-dk: #c2bdd4;
+	--grey-lt: #8e8ea0;
+	--grey-dk: #9d98b3;
+	--border-lt: #e0d8f0;
+	--border-dk: #3b3554;
+	--green-lt: #22c55e;
+	--green-dk: #34d67a;
+	--red-lt: #ef4444;
+	--red-dk: #ff6b6b;
+	--red-hover-lt: #f45a5a;
+	--red-hover-dk: #ff8585;
+	--amber-lt: #f59e0b;
+	--amber-dk: #fbbf24;
+	--blue-lt: #3b82f6;
+	--blue-dk: #6aa8ff;
+	--card-lt: #ffffff;
+	--card-dk: #221f2f;
+	--field-lt: #ffffff;
+	--field-dk: #1e1b2a;
+	--turn-bg-lt: #fff3e0;
+	--turn-bg-dk: #38291a;
+	--danger-soft-lt: #fdecec;
+	--danger-soft-dk: #3a2126;
+	--podium-1-lt: #fff8e1;
+	--podium-1-dk: #3a2f14;
+	--podium-2-lt: #eceff1;
+	--podium-2-dk: #2c3138;
+
+	/* Design tokens: light-dark() picks by the computed color-scheme, so the
+	   system preference and the header toggle go through the same values. */
+	--cream: light-dark(var(--cream-lt), var(--cream-dk));
+	--lavender: light-dark(var(--lavender-lt), var(--lavender-dk));
+	--sky: light-dark(var(--sky-lt), var(--sky-dk));
+	--coral: #ff6b35;
+	--coral-light: light-dark(var(--coral-hover-lt), var(--coral-hover-dk));
+	--coral-dark: light-dark(var(--coral-press-lt), var(--coral-press-dk));
+	--purple: light-dark(var(--purple-lt), var(--purple-dk));
+	--sunny: #ffb800;
+	--sunny-light: light-dark(var(--sunny-hover-lt), var(--sunny-hover-dk));
+	--ink: light-dark(var(--ink-lt), var(--ink-dk));
+	--slate: light-dark(var(--slate-lt), var(--slate-dk));
+	--grey: light-dark(var(--grey-lt), var(--grey-dk));
+	--border: light-dark(var(--border-lt), var(--border-dk));
+	--green: light-dark(var(--green-lt), var(--green-dk));
+	--red: light-dark(var(--red-lt), var(--red-dk));
+	--red-hover: light-dark(var(--red-hover-lt), var(--red-hover-dk));
+	--amber: light-dark(var(--amber-lt), var(--amber-dk));
+	--blue: light-dark(var(--blue-lt), var(--blue-dk));
+	--card: light-dark(var(--card-lt), var(--card-dk));
+	--field: light-dark(var(--field-lt), var(--field-dk));
+
+	/* Warm cream behind a coral turn box, straight from the design spec. */
+	--turn-bg: light-dark(var(--turn-bg-lt), var(--turn-bg-dk));
+	--danger-soft: light-dark(var(--danger-soft-lt), var(--danger-soft-dk));
+	--podium-1: light-dark(var(--podium-1-lt), var(--podium-1-dk));
+	--podium-2: light-dark(var(--podium-2-lt), var(--podium-2-dk));
+	--silver: #b0bec5;
+	--bronze: #cd7f32;
+
+	/* Text and marks painted on a saturated fill: white on coral, charcoal on
+	   sunny, so the pair stays readable in either scheme. */
+	--on-accent: #ffffff;
+	--on-sunny: #2d2d3a;
+
+	/* Translucent surfaces: the sticky bar, the modal veil and the countdown
+	   veil over the board. */
+	--glass: light-dark(rgb(255 252 245 / 85%), rgb(25 22 34 / 85%));
+	--glass-strong: light-dark(rgb(255 252 245 / 92%), rgb(25 22 34 / 92%));
+	--scrim: light-dark(rgb(255 252 245 / 82%), rgb(25 22 34 / 82%));
+	--focus-ring: 0 0 0 4px light-dark(rgb(124 58 237 / 12%), rgb(179 157 255 / 24%));
+
+	--shadow: 0 4px 16px light-dark(rgb(124 58 237 / 8%), rgb(0 0 0 / 45%));
+	--shadow-lift: 0 8px 24px light-dark(rgb(255 107 53 / 15%), rgb(255 107 53 / 22%));
+	--shadow-cta: 0 4px 12px rgb(255 107 53 / 30%);
+	--shadow-dialog: 0 12px 40px light-dark(rgb(45 45 58 / 12%), rgb(0 0 0 / 60%));
+
+	/* Legacy names: the board shells and the game components still read these.
+	   Boards keep their own colours (rule 9); these only dress the shell. */
+	--bg: var(--cream);
+	--panel: var(--card);
+	--muted: var(--slate);
+	--accent: var(--coral);
+	--bad: var(--red);
+	--good: var(--green);
+	--line: var(--border);
+	--focus: var(--sunny);
+
+	--font:
+		"Nunito", "Quicksand", "Poppins", system-ui, -apple-system, "Segoe UI",
+		sans-serif;
+	--mono: "JetBrains Mono", ui-monospace, sfmono-regular, menlo, monospace;
+
+	font-family: var(--font);
+}
+
+/* The toggle rewrites <meta name="color-scheme">; author CSS over the meta's
+   presentational hint is what actually pins the scheme. */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+	color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+	color-scheme: light;
+}
+
+/* Before light-dark(): the OS preference still picks the dark palette. */
+@supports not (color: light-dark(white, black)) {
+	@media (prefers-color-scheme: dark) {
+		:root {
+			--cream: var(--cream-dk);
+			--lavender: var(--lavender-dk);
+			--sky: var(--sky-dk);
+			--coral-light: var(--coral-hover-dk);
+			--coral-dark: var(--coral-press-dk);
+			--purple: var(--purple-dk);
+			--sunny-light: var(--sunny-hover-dk);
+			--ink: var(--ink-dk);
+			--slate: var(--slate-dk);
+			--grey: var(--grey-dk);
+			--border: var(--border-dk);
+			--green: var(--green-dk);
+			--red: var(--red-dk);
+			--red-hover: var(--red-hover-dk);
+			--amber: var(--amber-dk);
+			--blue: var(--blue-dk);
+			--card: var(--card-dk);
+			--field: var(--field-dk);
+			--turn-bg: var(--turn-bg-dk);
+			--danger-soft: var(--danger-soft-dk);
+			--podium-1: var(--podium-1-dk);
+			--podium-2: var(--podium-2-dk);
+			--glass: rgb(25 22 34 / 85%);
+			--glass-strong: rgb(25 22 34 / 92%);
+			--scrim: rgb(25 22 34 / 82%);
+			--focus-ring: 0 0 0 4px rgb(179 157 255 / 24%);
+			--shadow: 0 4px 16px rgb(0 0 0 / 45%);
+			--shadow-lift: 0 8px 24px rgb(255 107 53 / 22%);
+			--shadow-dialog: 0 12px 40px rgb(0 0 0 / 60%);
+		}
+	}
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--cream);
+	color: var(--ink);
+	font-family: var(--font);
+	font-weight: 400;
+	line-height: 1.7;
+	-webkit-font-smoothing: antialiased;
+}
+
+main {
+	--pad: 1.25rem;
+	max-width: 1200px;
+	margin: 0 auto;
+	padding: 2rem var(--pad) 3rem;
+}
+
+@media (min-width: 48rem) {
+	main {
+		--pad: 2rem;
+		padding-top: 3rem;
+		padding-bottom: 4.5rem;
+	}
+}
+
+/* Display headings: Nunito 800, tight tracking, warm charcoal. */
+h1 {
+	font-size: clamp(1.5rem, 3vw, 1.875rem);
+	font-weight: 800;
+	letter-spacing: -0.02em;
+	line-height: 1.2;
+	margin: 0;
+}
+
+h2 {
+	font-size: clamp(1.2rem, 2.2vw, 1.4rem);
+	font-weight: 700;
+	letter-spacing: -0.01em;
+	line-height: 1.2;
+	margin: 0 0 0.75rem;
+}
+
+p {
+	margin: 0.5rem 0;
+}
+
+a {
+	color: var(--purple);
+}
+
+/* ---------------------------------------------------------------- buttons */
+
+button {
+	font: inherit;
+	font-weight: 700;
+	line-height: 1.2;
+	color: var(--purple);
+	background: transparent;
+	border: 2px solid var(--purple);
+	border-radius: 12px;
+	padding: 0.65rem 1.1rem;
+	cursor: pointer;
+	transition:
+		background-color 150ms ease-out,
+		border-color 150ms ease-out,
+		color 150ms ease-out,
+		box-shadow 150ms ease-out,
+		transform 100ms ease-out;
+}
+
+/* Board squares keep their own look: no hover fill, no press shift (rule 9). */
+button:hover:not(:disabled):not(.square) {
+	background: var(--lavender);
+}
+
+button:active:not(:disabled):not(.square) {
+	transform: scale(0.95);
+}
+
+/* The account menu toggle is a <summary>, so it needs the same feedback. */
+summary {
+	cursor: pointer;
+	transition:
+		background-color 150ms ease-out,
+		border-color 150ms ease-out,
+		color 150ms ease-out,
+		transform 100ms ease-out;
+}
+
+summary:active {
+	transform: scale(0.95);
+}
+
+button:focus-visible,
+input:focus-visible,
+summary:focus-visible {
+	outline: 3px solid var(--sunny);
+	outline-offset: 3px;
+}
+
+button.primary {
+	background: var(--coral);
+	border-color: var(--coral);
+	color: var(--on-accent);
+	box-shadow: var(--shadow-cta);
+}
+
+button.primary:hover:not(:disabled) {
+	background: var(--coral-light);
+	border-color: var(--coral-light);
+}
+
+button.primary:active:not(:disabled) {
+	background: var(--coral-dark);
+	border-color: var(--coral-dark);
+}
+
+button.danger {
+	background: var(--red);
+	border-color: var(--red);
+	color: var(--on-accent);
+}
+
+button.danger:hover:not(:disabled) {
+	background: var(--red-hover);
+	border-color: var(--red-hover);
+}
+
+button.fun {
+	background: var(--sunny);
+	border-color: var(--sunny);
+	color: var(--on-sunny);
+}
+
+button.fun:hover:not(:disabled) {
+	background: var(--sunny-light);
+	border-color: var(--sunny-light);
+}
+
+button:disabled {
+	background: var(--border);
+	border-color: var(--border);
+	color: var(--grey);
+	box-shadow: none;
+	cursor: not-allowed;
+}
+
+/* An action that looks like a link (mode switches, Forgot password). */
+button.linkish {
+	background: none;
+	border-color: transparent;
+	color: var(--purple);
+	padding: 0.25rem 0;
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+button.linkish:hover:not(:disabled) {
+	background: none;
+	border-color: transparent;
+	color: var(--coral-dark);
+}
+
+/* ----------------------------------------------------------------- inputs */
+
+input {
+	font: inherit;
+	color: var(--ink);
+	background: var(--field);
+	border: 2px solid var(--border);
+	border-radius: 12px;
+	padding: 0.65rem 0.85rem;
+	width: 100%;
+	transition:
+		border-color 150ms ease-out,
+		box-shadow 150ms ease-out;
+}
+
+input::placeholder {
+	color: var(--grey);
+}
+
+input:focus-visible {
+	border-color: var(--purple);
+	box-shadow: var(--focus-ring);
+}
+
+input:disabled {
+	background: var(--lavender);
+	color: var(--grey);
+	cursor: not-allowed;
+}
+
+label {
+	display: block;
+	font-size: 0.85rem;
+	font-weight: 700;
+	color: var(--slate);
+	margin-bottom: 0.3rem;
+}
+
+.field {
+	margin-bottom: 1rem;
+}
+
+.field .hint {
+	margin: 0.35rem 0 0;
+	font-size: 0.78rem;
+	line-height: 1.35;
+}
+
+.field input {
+	width: 100%;
+}
+
+/* Inputs laid out beside a button share the row instead of filling it. */
+.row input[type='number'] {
+	flex: 0 0 auto;
+	width: 5.5rem;
+}
+
+.row input:not([type='number']) {
+	flex: 1 1 8rem;
+	width: auto;
+	min-width: 0;
+}
+
+/* A password input with its show/hide icon sharing one box. */
+.secret {
+	position: relative;
+	display: flex;
+	align-items: center;
+}
+
+.secret input {
+	padding-right: 3rem;
+}
+
+.secret .reveal {
+	position: absolute;
+	right: 0.3rem;
+	display: grid;
+	place-items: center;
+	width: 2.25rem;
+	height: 2.25rem;
+	padding: 0;
+	border: none;
+	border-radius: 10px;
+	background: none;
+	color: var(--slate);
+}
+
+.secret .reveal:hover:not(:disabled) {
+	background: var(--lavender);
+	color: var(--purple);
+}
+
+/* Live message regions stay in the DOM so a screen reader hears changes. */
+.messages {
+	min-height: 1.5rem;
+}
+
+.messages p {
+	margin: 0.35rem 0;
+	font-weight: 700;
+}
+
+/* Loading: a bouncing coral die, the friendly alternative to a spinner. */
+.loading {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+}
+
+.die {
+	width: 1.35rem;
+	height: 1.35rem;
+	border-radius: 8px;
+	background: var(--coral);
+	box-shadow: inset -0.35rem -0.35rem 0 rgb(0 0 0 / 12%);
+	animation: die-bounce 0.9s ease-in-out infinite;
+}
+
+@keyframes die-bounce {
+	0%,
+	100% {
+		transform: translateY(0) rotate(0deg);
+	}
+
+	50% {
+		transform: translateY(-6px) rotate(12deg);
+	}
+}
+
+/* ------------------------------------------------------------------ cards */
+
+.card {
+	background: var(--card);
+	border: 2px solid var(--border);
+	border-radius: 16px;
+	box-shadow: var(--shadow);
+	padding: 24px;
+	margin-bottom: 1.25rem;
+}
+
+/* A card inside a card reads as the secondary lavender surface. */
+.card .card {
+	background: var(--lavender);
+	box-shadow: none;
+	border-color: var(--border);
+}
+
+/* ---------------------------------------------------- home entries as tiles */
+
+.entries {
+	display: grid;
+	gap: 1rem;
+	grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+}
+
+.entry {
+	text-align: left;
+	padding: 1.15rem 1.25rem;
+	background: var(--card);
+	border: 2px solid var(--border);
+	border-radius: 16px;
+	color: var(--ink);
+	font-size: 1.05rem;
+	box-shadow: var(--shadow);
+	transition:
+		background-color 200ms ease-out,
+		border-color 200ms ease-out,
+		box-shadow 200ms ease-out,
+		transform 200ms ease-out;
+}
+
+.entry:hover:not(:disabled) {
+	background: var(--card);
+	border-color: var(--coral);
+	box-shadow: var(--shadow-lift);
+	transform: translateY(-4px);
+}
+
+.entry small {
+	display: block;
+	margin-top: 0.25rem;
+	font-weight: 400;
+	font-size: 0.9rem;
+	line-height: 1.5;
+	color: var(--slate);
+}
+
+.entry.primary {
+	background: var(--coral);
+	border-color: var(--coral);
+	color: var(--on-accent);
+	box-shadow: var(--shadow-cta);
+}
+
+.entry.fun {
+	background: var(--sunny);
+	border-color: var(--sunny);
+	color: var(--on-sunny);
+}
+
+.entry.primary:hover:not(:disabled) {
+	background: var(--coral-light);
+	border-color: var(--coral-light);
+}
+
+.entry.fun:hover:not(:disabled) {
+	background: var(--sunny-light);
+	border-color: var(--sunny-light);
+}
+
+.entry.primary small {
+	color: var(--on-accent);
+	opacity: 0.9;
+}
+
+.entry.fun small {
+	color: var(--on-sunny);
+	opacity: 0.9;
+}
+
+/* ------------------------------------------------------ badges and labels */
+
+.badge {
+	display: inline-block;
+	padding: 0.15rem 0.7rem;
+	font-size: 13px;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.5px;
+	line-height: 1.6;
+	border-radius: 20px;
+	background: var(--lavender);
+	border: 2px solid var(--border);
+	color: var(--purple);
+}
+
+.badge.win {
+	color: var(--green);
+}
+
+.badge.loss {
+	color: var(--red);
+}
+
+.badge.pending {
+	color: var(--amber);
+}
+
+/* ------------------------------------------------------------------ layout */
+
+.row {
+	display: flex;
+	gap: 0.6rem;
+	align-items: center;
+	flex-wrap: wrap;
+}
+
+.muted {
+	color: var(--slate);
+}
+
+.bad {
+	color: var(--red);
+}
+
+.good {
+	color: var(--green);
+}
+
+/* Friendly empty states: a smiling die and one line of plain words. */
+.empty {
+	padding: 2rem 1rem;
+	text-align: center;
+	color: var(--slate);
+}
+
+.empty::before {
+	content: "🎲";
+	display: block;
+	margin-bottom: 0.5rem;
+	font-size: 2.5rem;
+	line-height: 1;
+}
+
+/* --------------------------------------------- tables as leaderboard rows */
+
+table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+th,
+td {
+	text-align: left;
+	padding: 0.6rem 0.75rem;
+	border-bottom: 1px solid var(--border);
+}
+
+th {
+	font-size: 0.78rem;
+	font-weight: 700;
+	text-transform: uppercase;
+	letter-spacing: 0.5px;
+	color: var(--purple);
+	border-bottom: 2px solid var(--border);
+}
+
+td {
+	color: var(--ink);
+}
+
+tbody tr:nth-child(odd) {
+	background: var(--card);
+}
+
+tbody tr:nth-child(even) {
+	background: var(--lavender);
+}
+
+/* Scores and ranks read as data, so they get the monospace face. */
+tbody td:first-child {
+	font-family: var(--mono);
+	font-weight: 700;
+}
+
+/* Podium rows: gold, silver, bronze. */
+tbody tr.rank-1 {
+	background: var(--podium-1);
+	box-shadow: inset 4px 0 0 var(--sunny);
+}
+
+tbody tr.rank-2 {
+	background: var(--podium-2);
+	box-shadow: inset 4px 0 0 var(--silver);
+}
+
+tbody tr.rank-3 {
+	background: var(--turn-bg);
+	box-shadow: inset 4px 0 0 var(--bronze);
+}
+
+/* ------------------------------------------------- modals and dialog panels */
+
+.overlay {
+	position: fixed;
+	inset: 0;
+	z-index: 20;
+	display: grid;
+	place-items: center;
+	padding: 1rem;
+	background: var(--glass);
+	backdrop-filter: blur(6px);
+}
+
+.dialog {
+	width: min(100%, 24rem);
+	padding: 24px;
+	background: var(--card);
+	border: 2px solid var(--border);
+	border-radius: 24px;
+	box-shadow: var(--shadow-dialog);
+}
+
+.sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+/* ------------------------------------------------- responsive defaults */
+
+/* Tables scroll inside their card instead of widening the page. */
+.table-wrap {
+	overflow-x: auto;
+	-webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 48rem) {
+	main {
+		--pad: 1rem;
+		padding: 1.25rem var(--pad) 2rem;
+	}
+
+	.card {
+		padding: 1.15rem;
+		border-radius: 14px;
+	}
+
+	.entry {
+		padding: 1rem;
+	}
+
+	th,
+	td {
+		padding: 0.45rem 0.5rem;
+	}
+
+	th {
+		white-space: nowrap;
+	}
+
+	.dialog {
+		padding: 1.25rem;
+	}
+}
+
+/* Coarse pointers get comfortable 44px touch targets. */
+@media (pointer: coarse) {
+	button,
+	summary,
+	input {
+		min-height: 44px;
+	}
+
+	.secret .reveal {
+		width: 2.75rem;
+		height: 2.75rem;
+	}
+}
+
+/* ------------------------------------------------------------------ motion */
+
+@keyframes rise {
+	from {
+		opacity: 0;
+		transform: translateY(12px);
+	}
+
+	to {
+		opacity: 1;
+		transform: none;
+	}
+}
+
+/* Each screen arrives with a short, slightly bouncy rise. */
+main > section {
+	animation: rise 250ms ease-out both;
+}
+
+/* The match screen contains fixed overlays (the round countdown, the draw
+   offer); a transform animation would become their containing block and break
+   viewport centring, so the match only fades in. */
+@keyframes fade-in {
+	from {
+		opacity: 0;
+	}
+
+	to {
+		opacity: 1;
+	}
+}
+
+main > section.match {
+	animation: fade-in 250ms ease-out;
+}
+
+/* Rule 7: fades stay, bounces and confetti go. */
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
