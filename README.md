@@ -195,3 +195,8 @@ two browser profiles on one machine with the dev server (section 7, step 4).
 - Load test: `tools/loadtest` (see `tools/loadtest/RESULTS.md`).
 - Web checks: `cd web && npm run check && npm run test`.
 - Never commit `.env`, `*.pem` certificate files, `target/`, or generated `web/src/wasm/`.
+
+
+## License
+
+Source code is licensed under the [Apache License 2.0](./LICENSE)
